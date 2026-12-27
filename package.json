@@ -1,0 +1,30 @@
+{
+  "name": "hargent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Governed Coding Agent Runtime with sandbox isolation, crash-idempotent recovery, target-scoped release gates, and budget-aware test-time decisions",
+  "bin": {
+    "hargent": "./dist/packages/cli/src/bin.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && chmod +x dist/packages/cli/src/bin.js && node scripts/build-dsh-plugin-bundle.mjs",
+    "hargent": "node dist/packages/cli/src/bin.js",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "1.11.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.2"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild"
+    ]
+  }
+}

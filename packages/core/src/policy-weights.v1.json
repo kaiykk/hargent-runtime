@@ -1,0 +1,9 @@
+{
+  "version": "v1",
+  "w1": 1.0,
+  "w2": 0.8,
+  "beta": 1.2,
+  "gamma": 0.9,
+  "minExploreSteps": 2,
+  "maxSameFailureStreak": 2
+}

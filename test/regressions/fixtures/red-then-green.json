@@ -1,0 +1,92 @@
+{
+  "schemaVersion": "fault_fixture.v1",
+  "executable": false,
+  "baseCommit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "firstObservableDeviation": {
+    "kind": "verification",
+    "eventSeq": 2,
+    "timestamp": "2026-12-26T12:00:00.000Z",
+    "summary": "Verification did not pass.",
+    "targetId": "T1",
+    "failureCode": "failed",
+    "specVersion": 1,
+    "workspaceDigest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "humanConfirmedRootCause": {
+    "confirmed": false,
+    "summary": null,
+    "confirmedBy": null,
+    "confirmedAt": null
+  },
+  "reproducibility": "REPRODUCIBLE",
+  "missingContextFields": [],
+  "replayInput": {
+    "specVersion": 1,
+    "workspaceTreeSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "executionState": "completed",
+    "protocolViolation": false,
+    "hasDiff": true,
+    "workspaceDiverged": false,
+    "manifestBound": true,
+    "targets": [
+      {
+        "targetId": "T1",
+        "clauseId": "C1",
+        "kind": "behavioral_test",
+        "source": "trusted_manifest"
+      },
+      {
+        "targetId": "T2",
+        "clauseId": "C1",
+        "kind": "behavioral_test",
+        "source": "trusted_manifest"
+      }
+    ],
+    "activeClauses": [
+      "C1"
+    ],
+    "humanSignoffClauses": [],
+    "humanSignoffs": [],
+    "verifications": [
+      {
+        "targetId": "T1",
+        "source": "trusted_manifest",
+        "state": "failed",
+        "specVersion": 1,
+        "workspaceTreeSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "passedTests": 0,
+        "zeroTestsDetected": false
+      },
+      {
+        "targetId": "T2",
+        "source": "trusted_manifest",
+        "state": "test_pass",
+        "specVersion": 1,
+        "workspaceTreeSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "passedTests": 1,
+        "zeroTestsDetected": false
+      }
+    ],
+    "assertionWeakeningFindings": [],
+    "observations": [
+      {
+        "eventSeq": 2,
+        "timestamp": "2026-12-26T12:00:00.000Z",
+        "kind": "verification",
+        "checkIndex": 0
+      },
+      {
+        "eventSeq": 3,
+        "timestamp": "2026-12-26T12:00:00.000Z",
+        "kind": "verification",
+        "checkIndex": 1
+      },
+      {
+        "eventSeq": 3,
+        "timestamp": "2026-12-26T12:00:00.000Z",
+        "kind": "gate"
+      }
+    ]
+  },
+  "expectedVerdict": "failed"
+}

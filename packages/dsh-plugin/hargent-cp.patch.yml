@@ -1,0 +1,13 @@
+# Official dsh 0.3.0-rc.1 Cordis patch overlay mounting @hargent/core Dev Delivery Control Plane.
+# Relative plugin paths are anchored beside this patch file by Cordis.
+# Usage:
+#   dsh --profile headless --patch ./packages/dsh-plugin/hargent-cp.patch.yml "your prompt"
+- insert:
+    - id: hargent-control-plane
+      name: ../../dist/packages/dsh-plugin/src/index.js
+      config:
+        enabled: true
+        enforcementMode: enforced
+        wallTimeoutMs: 480000
+        maxAgentTurns: 60
+        maxRepairRounds: 1

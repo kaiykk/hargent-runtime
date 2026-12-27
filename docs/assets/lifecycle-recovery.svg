@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 430" width="1120" height="430" role="img" aria-label="Hargent Crash-Idempotent WAL and Release Gate Flow">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#5C584F"/>
+    </marker>
+    <marker id="arr-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#1F6F5B"/>
+    </marker>
+    <marker id="arr-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#9E2A2B"/>
+    </marker>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .mono { font-family: "SFMono-Regular", Menlo, Consolas, monospace; }
+      .title { font-size: 19px; font-weight: 700; fill: #1C1B18; }
+      .sub { font-size: 12.2px; fill: #5C584F; }
+      .ct { font-size: 13px; font-weight: 700; fill: #1C1B18; }
+      .cm { font-size: 10.5px; fill: #4A463E; }
+      .cs { font-size: 11px; fill: #5C584F; }
+    </style>
+  </defs>
+
+  <rect x="0" y="0" width="1120" height="430" rx="14" fill="#FAF9F5"/>
+  <rect x="0.75" y="0.75" width="1118.5" height="428.5" rx="13.5" fill="none" stroke="#E4E0D5" stroke-width="1.5"/>
+
+  <text x="34" y="40" class="sans title">Crash-Idempotent Write Protocol &amp; Deterministic Recovery</text>
+  <text x="34" y="60" class="sans sub">What happens if the process is killed (kill -9) between ACTION_INTENT and ACTION_COMMITTED? Zero silent double-writes, zero fake green.</text>
+
+  <!-- Main Happy Path Row -->
+  <rect x="34" y="88" width="212" height="94" rx="10" fill="#FFFFFF" stroke="#DDD7C8" stroke-width="1.2"/>
+  <text x="48" y="110" class="sans ct">1. Scope Authorization</text>
+  <text x="48" y="129" class="mono cm">WriteScopeProposal</text>
+  <text x="48" y="147" class="sans cs">Host intersects denyGlobs</text>
+  <text x="48" y="164" class="sans cs">Binds (task, tree, specVer)</text>
+
+  <rect x="278" y="88" width="224" height="94" rx="10" fill="#FEF6E7" stroke="#E6C896" stroke-width="1.3"/>
+  <text x="292" y="110" class="sans ct" fill="#7D480E">2. Persist WAL Intent</text>
+  <text x="292" y="129" class="mono cm" fill="#7D480E">ACTION_INTENT + fsync</text>
+  <text x="292" y="147" class="sans cs" fill="#7D480E">Snapshot pre-image + SHA-256</text>
+  <text x="292" y="164" class="sans cs" fill="#7D480E">Reserve request/wall budget</text>
+
+  <rect x="534" y="88" width="234" height="94" rx="10" fill="#FFFFFF" stroke="#DDD7C8" stroke-width="1.2"/>
+  <text x="548" y="110" class="sans ct">3. Isolated Execution</text>
+  <text x="548" y="129" class="mono cm">authorized-writer / CoW bash</text>
+  <text x="548" y="147" class="sans cs">Write: O_NOFOLLOW + rename</text>
+  <text x="548" y="164" class="sans cs">Shell: disposable --network=none</text>
+
+  <rect x="800" y="88" width="286" height="94" rx="10" fill="#ECF6F2" stroke="#A7D3C5" stroke-width="1.3"/>
+  <text x="814" y="110" class="sans ct" fill="#1F6F5B">4. Commit &amp; Release Gate</text>
+  <text x="814" y="129" class="mono cm" fill="#1F6F5B">ACTION_COMMITTED + fsync</text>
+  <text x="814" y="147" class="sans cs" fill="#1F6F5B">evaluateReleaseGate(): 4-row truth</text>
+  <text x="814" y="164" class="sans cs" fill="#1F6F5B">ready_for_review OR DRAFT_UNVERIFIED</text>
+
+  <line x1="246" y1="135" x2="276" y2="135" stroke="#5C584F" stroke-width="1.5" marker-end="url(#arr)"/>
+  <line x1="502" y1="135" x2="532" y2="135" stroke="#5C584F" stroke-width="1.5" marker-end="url(#arr)"/>
+  <line x1="768" y1="135" x2="798" y2="135" stroke="#1F6F5B" stroke-width="1.6" marker-end="url(#arr-green)"/>
+
+  <line x1="651" y1="182" x2="651" y2="232" stroke="#9E2A2B" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#arr-red)"/>
+  <rect x="498" y="194" width="306" height="22" rx="5" fill="#FCEEEF" stroke="#E4B4B5"/>
+  <text x="651" y="209" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#9E2A2B">kill -9 / Power Loss / Orphan Container</text>
+
+  <rect x="34" y="236" width="1052" height="162" rx="12" fill="#FCEEEF" stroke="#E4B4B5" stroke-width="1.3"/>
+  <text x="52" y="260" class="sans" font-size="11.2" font-weight="700" letter-spacing="0.8" fill="#9E2A2B">DETERMINISTIC CRASH RECOVERY SEQUENCE (ZERO BLIND RETRY · 8 FAULT-INJECTION CLASSES)</text>
+
+  <rect x="52" y="274" width="236" height="106" rx="9" fill="#FFFFFF" stroke="#E4B4B5" stroke-width="1.1"/>
+  <text x="66" y="296" class="sans ct">A. Reclaim Lock &amp; Quiesce</text>
+  <text x="66" y="315" class="mono cm">task.lock.reclaim</text>
+  <text x="66" y="334" class="sans cs">Kill stale containerId first</text>
+  <text x="66" y="351" class="sans cs">Verify Running=false via inspect</text>
+  <text x="66" y="368" class="sans cs">Only then take over task.lock</text>
+
+  <rect x="314" y="274" width="236" height="106" rx="9" fill="#FFFFFF" stroke="#E4B4B5" stroke-width="1.1"/>
+  <text x="328" y="296" class="sans ct">B. Quarantine Corrupt Tail</text>
+  <text x="328" y="315" class="mono cm">action-log.corrupt-tail.*</text>
+  <text x="328" y="334" class="sans cs">Truncate half-written JSON line</text>
+  <text x="328" y="351" class="sans cs">Append CONTAINER_STOPPED</text>
+  <text x="328" y="368" class="sans cs">Unsettled budget stays deducted</text>
+
+  <rect x="576" y="274" width="236" height="106" rx="9" fill="#FFFFFF" stroke="#E4B4B5" stroke-width="1.1"/>
+  <text x="590" y="296" class="sans ct">C. Suspend Ambiguity</text>
+  <text x="590" y="315" class="mono cm">AWAITING_RECOVERY_DECISION</text>
+  <text x="590" y="334" class="sans cs">Open INTENT never auto-replays</text>
+  <text x="590" y="351" class="sans cs">External cmd forbids rollback</text>
+  <text x="590" y="368" class="sans cs">Committed write aligns Pi offset</text>
+
+  <rect x="838" y="274" width="230" height="106" rx="9" fill="#FFFFFF" stroke="#A7D3C5" stroke-width="1.2"/>
+  <text x="852" y="296" class="sans ct" fill="#1F6F5B">D. Explicit Operator Choice</text>
+  <text x="852" y="315" class="mono cm" fill="#1F6F5B">hargent recover &lt;taskId&gt;</text>
+  <text x="852" y="334" class="mono" font-size="10.5" fill="#1C1B18">--accept-current</text>
+  <text x="852" y="351" class="mono" font-size="10.5" fill="#1C1B18">--rollback-pre-intent</text>
+  <text x="852" y="368" class="sans cs">Verified against preImageSha256</text>
+
+  <line x1="288" y1="327" x2="312" y2="327" stroke="#9E2A2B" stroke-width="1.4" marker-end="url(#arr-red)"/>
+  <line x1="550" y1="327" x2="574" y2="327" stroke="#9E2A2B" stroke-width="1.4" marker-end="url(#arr-red)"/>
+  <line x1="812" y1="327" x2="836" y2="327" stroke="#1F6F5B" stroke-width="1.4" marker-end="url(#arr-green)"/>
+</svg>

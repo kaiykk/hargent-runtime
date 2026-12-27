@@ -1,0 +1,21 @@
+{
+  "schemaVersion": "fault_fixture.v1",
+  "executable": false,
+  "baseCommit": "",
+  "firstObservableDeviation": null,
+  "humanConfirmedRootCause": {
+    "confirmed": false,
+    "summary": null,
+    "confirmedBy": null,
+    "confirmedAt": null
+  },
+  "reproducibility": "NOT_REPRODUCIBLE_MISSING_CONTEXT",
+  "missingContextFields": [
+    "firstObservableDeviation",
+    "baseCommit",
+    "workspaceDigest",
+    "replayInput"
+  ],
+  "replayInput": null,
+  "expectedVerdict": null
+}
