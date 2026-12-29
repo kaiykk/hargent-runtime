@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { capNano, nanoToUsd, usdToNano } from "./budget-preflight.js";
 import { atomicWrite, projectTaskState, readLogPrefix, syncDirectory, writeDurable, type DomainEvent, type LocalCap, type RequestReservation, type LogEntry } from "./action-log.js";
 import { redactSecrets, sanitizeUnknown } from "./sanitize.js";
 import type { SanitizedTaskEvent, TaskRecord, VerificationRecord } from "./types.js";
@@ -515,10 +516,16 @@ export class TaskStore {
   }
 
   /** Creation caps are immutable. A later invocation may impose a tighter turn limit. */
-  public remainingBudget(taskId: string, turn: { maxRequests?: number; wallTimeoutSec?: number } = {}) {
-    const { task, reservedRequestsCount, consumedWallMs } = this.project(taskId);
+  public remainingBudget(taskId: string, turn: { maxRequests?: number; wallTimeoutSec?: number; maxCostUsd?: number; maxOutputTokens?: number } = {}) {
+    const { task, reservedRequestsCount, consumedWallMs, committedCostNano } = this.project(taskId);
     const limits = task.localBudget ?? { maxRequests: 250, maxWallSec: 1800 };
+    const tighter = (a?: number, b?: number) => a === undefined ? b : b === undefined ? a : Math.min(a, b);
+    const maxCostUsd = tighter(limits.maxCostUsd, turn.maxCostUsd);
+    const maxOutputTokens = tighter(limits.maxOutputTokens, turn.maxOutputTokens);
     return {
+      ...(maxOutputTokens !== undefined && { maxOutputTokens }),
+      ...(maxCostUsd !== undefined && { maxCostUsd, committedCostNano,
+        remainingCostUsd: nanoToUsd(capNano(maxCostUsd) - committedCostNano) }),
       reservedRequestsCount,
       remainingRequests: Math.min(turn.maxRequests ?? Infinity, limits.maxRequests - reservedRequestsCount),
       remainingMs: Math.min((turn.wallTimeoutSec ?? Infinity) * 1000, limits.maxWallSec * 1000 - consumedWallMs),
@@ -526,11 +533,13 @@ export class TaskStore {
   }
 
   /** Check the authoritative prefix again under the existing single-writer lock. */
-  public reserveRequest(taskId: string, info: RequestReservation): LocalCap | undefined {
+  public reserveRequest(taskId: string, info: RequestReservation, turn?: { maxCostUsd?: number }): LocalCap | undefined {
     this.assertWriter(taskId);
-    const { remainingRequests, remainingMs } = this.remainingBudget(taskId);
+    const { remainingRequests, remainingMs, maxCostUsd, committedCostNano } = this.remainingBudget(taskId, turn);
     if (!(remainingRequests > 0)) return "paused_request_limit";
     if (!(remainingMs > 0)) return "paused_timeout";
+    if (maxCostUsd !== undefined && (info.reserveUpperBoundUsd === undefined ||
+        usdToNano(info.reserveUpperBoundUsd) > capNano(maxCostUsd) - committedCostNano!)) return "paused_budget_limit";
     this.append(taskId, { type: "REQUEST_RESERVED", ...info }, info.reservedAt);
   }
 
@@ -579,6 +588,13 @@ export class TaskStore {
       const timestamp = new Date().toISOString();
       const event = { timestamp, type, ...(options.turn !== undefined ? { turn: options.turn } : {}),
         details: sanitizeUnknown(details, options.extraSecrets ?? []) as Record<string, unknown> };
+      // The generic sanitizer masks every key containing "token". Restore
+      // only this verified numeric limit, never a caller-supplied string.
+      if (type === "gateway_request_verified") {
+        const limit = (details.wireSummary as { max_tokens?: unknown } | undefined)?.max_tokens;
+        if (typeof limit === "number" && Number.isSafeInteger(limit) && limit > 0)
+          (event.details.wireSummary as Record<string, unknown>).max_tokens = limit;
+      }
       this.append(taskId, { type: "TELEMETRY", event }, timestamp);
     } finally { if (lock) this.releaseTaskLock(lock); }
   }

@@ -26,6 +26,16 @@ Both `--policy fixed` (deterministic baseline) and `--policy adaptive` (budget-a
 
 `checkpoint export` and `checkpoint restore` snapshot workspace state, active grants, and remaining budget so `fixed` and `adaptive` policies can be compared from identical starting points. A compact adapter bundle in `packages/dsh-plugin` checks that the core control plane also runs outside the standalone CLI. WAL record formats, sandbox isolation details, and checkpoint contracts are documented in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
+### Dynamic policy
+
+Start a new task with both `HARGENT_CP_DYNAMIC_DECISION=1` and `--policy adaptive`. Look for `weightsVersion: "v2"` in the decision record.
+
+- Reading new code, changing the tree or getting a new verification result counts as strong progress. Different shell output alone counts as weak progress. When exploration stalls, the host can block `bash` for a turn (`ADMISSION_NARROWED`) while keeping targeted reads and authorized edits available.
+- `ToolOutputGate` sends raw output to the host parser before clipping the model's copy to `24,576 B` per batch. Repeats get a `DUPLICATE_OF` marker. The model can fetch lines from a long result with `SP_REF` and `read_spool_slice`.
+- Once required checks pass, the host can run a distinct public sibling check for Python, TypeScript or Go (`HOST_SUPPLEMENTARY_VERIFY`). It can veto delivery but cannot satisfy a required target.
+- After a green run, a denied write can trigger one `FINALIZE_ONLY` request with `tool_choice="none"`. The host checks for both an unchanged code tree and the absence of a matching write intent. It consumes the opportunity atomically with the request reservation.
+- The gateway checks the worst-case reservation in fixed units of `1e-8` USD before sending. It pauses if the request would exceed the cap and never retries a deterministic budget `429`.
+
 ## Quickstart
 
 Requires Node.js `>=22.19` and `pnpm`. Docker (or Colima on macOS) with a local image is only needed for live `--network=none` tasks and Docker test suites; the offline tests below run without a container daemon.
@@ -33,19 +43,10 @@ Requires Node.js `>=22.19` and `pnpm`. Docker (or Colima on macOS) with a local 
 ```bash
 pnpm install --frozen-lockfile && pnpm typecheck && pnpm build
 
-# Zero-Docker offline test suite (8 suites)
-pnpm exec vitest run \
-  test/core-exploration-budget.test.ts \
-  test/cli-exploration-governor.test.ts \
-  test/cli-ownership-guard.test.ts \
-  test/dsh-plugin-bundle.test.ts \
-  test/gateway.test.ts \
-  test/pr5a-git-tracked-ignored.test.ts \
-  test/regressions/fault-fixture-replay.test.ts \
-  test/v3-cycle2-control-plane.test.ts
+sh scripts/test-offline.sh
 ```
 
-This builds `dist/packages/cli/src/bin.js` and the `dsh-plugin` adapter bundle, then runs the 8 offline suites covering budget governance, ownership checks, the loopback gateway, control-plane invariants, git-tracked ignored paths, and fault-fixture replay. Remaining suites under `test/` exercise live Docker isolation and CoW snapshots.
+The build writes `dist/packages/cli/src/bin.js` and the DSH plugin bundle. The [offline script](scripts/test-offline.sh) sets `AEH_ROOT=/nonexistent` and runs the standalone suites. A full `pnpm test` also runs tests that require Docker.
 
 ### Run a task
 
@@ -78,13 +79,13 @@ Switch policies with `--policy adaptive`, or invoke the [`scripts/hargent-fixed.
 
 See [docs/CLI_USAGE.md](docs/CLI_USAGE.md) for `continue`, `review`, `signoff`, `recover`, `checkpoint export/restore`, `export-fault-fixture`, interactive `chat`, and exit codes.
 
-## Evaluation and Sandbox Overhead
+## Paired evaluations
 
-`hargent-runtime` keeps execution and grading decoupled. The companion harness [`agent-verdict`](https://github.com/kaiykk/agent-verdict) scores runs strictly through read-only artifacts: sanitized WAL and decision JSONL logs, exported checkpoints, and final patches. It breaks results down into `code pass`, `fresh verification evidence`, `policy compliance`, `full delivery`, and cost per reliable pass (`$/pass^k`).
+Across 55 historical runs, cached input accounted for `89.69%` of tokens and `7.54%` of spend. Output accounted for `3.89%` of tokens and `65.47%` of spend. These shares cover 603 settled requests and exclude two pending requests.
 
-Early audits found agents often passed unit tests without fresh verification evidence on the final tree, or got a local green run that failed independent checks. That gap is why the release gate checks freshness and assertion integrity, and why we run paired `fixed` vs `adaptive` evaluations. Live paired model benchmarks are still running, so no pass-rate lift is claimed here. Before writing JSONL logs to disk, the runtime strips raw prompts, host paths, and secrets; `agent-verdict` projects those records into OpenTelemetry spans.
+A separate exploratory comparison covered 30 runs across Python, TypeScript and Go. Four runs in the final six pairs were invalid. In the three pairs with two valid runs, adaptive delivered `2/3` tasks on 27 requests and fixed delivered `0/3` on 39. Across all six pairs, the lower bound on the delivery difference was zero and settled spend was higher for adaptive (`$0.2600` vs `$0.2109`). The baseline stays in place (`HOLD_FORMAL_PROMOTE`).
 
-Copy-on-Write snapshots plus read-only dependency projection leave the authoritative workspace bit-for-bit unchanged and cut end-to-end disposable verification from 7.4s to 1.4s on macOS APFS (`5.3–5.9×`) and from 1.26s to 0.88s on Linux ext4 (`1.43×`).
+These are historical observations. The offline tests exercise the mechanisms and cannot reconstruct the live bills.
 
 ## Repository Layout
 
@@ -99,9 +100,9 @@ Copy-on-Write snapshots plus read-only dependency projection leave the authorita
 
 ## Roadmap
 
-- `v0.1` (done): Core runtime governance. Ships isolated working copies, disposable `--network=none` CoW sandboxes, scoped host writes with WAL crash recovery, the target-scoped release gate, fault-fixture export, and deterministic checkpoints.
-- `v0.2` (in progress): Budget-aware test-time decisions. Paired live benchmarks of `fixed` vs `adaptive` policies under WAL-reserved inference budgets via [`agent-verdict`](https://github.com/kaiykk/agent-verdict).
-- `v0.3` (planned): Eval-gated extensions. Turn-level Context Engineering, Scoped Memory (enabled only when net-positive on `$/pass^k`), a Governed MCP tool boundary under the existing sandbox and write controls, and a lightweight Trace/Cost Viewer over sanitized JSONL logs.
+- v0.1–v0.2 introduced isolated workspaces, write recovery, target checks and policy comparisons.
+- v0.3–v0.3.3 added dynamic routing, bounded output, sibling checks, budget preflight and one-shot finalization. When delivery is allowed, the prompt now asks for the delivery statement first.
+- Next, collect more complete pairs and check which failures public sibling tests miss.
 
 ## License
 

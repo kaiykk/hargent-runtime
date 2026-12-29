@@ -26,6 +26,16 @@
 
 `checkpoint export` / `restore` 可导出并恢复工作区状态、有效授权与剩余预算，方便在相同起点上对照 `fixed` 和 `adaptive` 策略。`packages/dsh-plugin` 里的适配包验证了核心控制面也能脱离独立 CLI 接入外部宿主。WAL 事件格式、sandbox 隔离细则和 checkpoint 契约见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
+### 动态策略
+
+新建任务时，同时设置 `HARGENT_CP_DYNAMIC_DECISION=1` 和 `--policy adaptive` 才会启用 v2 决策。可从决策记录的 `weightsVersion` 核对。
+
+- 读到新代码、实际修改或验证结果变化算强进展。仅拿到不同的命令输出算弱进展。探索停滞时，宿主会限制下一轮的 `bash`（`ADMISSION_NARROWED`），仍允许定向读取和已获授权的修改。
+- `ToolOutputGate` 在截断前把原始输出交给宿主判定。模型每批最多收到 `24,576 B`。重复内容用 `DUPLICATE_OF` 标记，长输出可凭 `SP_REF` 调用 `read_spool_slice` 分段读取。
+- 必验全过后，宿主可从 Python、TypeScript 和 Go 公开测试中挑选与必验不同的命令做补验（`HOST_SUPPLEMENTARY_VERIFY`）。补验可以否决交付，不能替代必验。
+- 过测后若写入被拒，宿主会核对日志里没有对应的写入意图，且代码树未变。满足条件后可给模型一次只写交付说明的机会（`FINALIZE_ONLY`，`tool_choice="none"`）。这次机会和请求预留在同一条日志里扣减。
+- 网关按 `1e-8` 美元为单位预检请求费用上限。余额不足时在发送前暂停，遇到确定的预算拒绝（HTTP `429`）不重试。
+
 ## 快速开始
 
 需要 Node.js `>=22.19` 和 `pnpm`。只有跑在线 `--network=none` 任务或 Docker 测试套件时才需要本地 Docker（macOS 可用 Colima）与预拉取镜像，下方离线测试不依赖 Docker。
@@ -33,19 +43,10 @@
 ```bash
 pnpm install --frozen-lockfile && pnpm typecheck && pnpm build
 
-# 零 Docker 离线测试（8 个测试文件）
-pnpm exec vitest run \
-  test/core-exploration-budget.test.ts \
-  test/cli-exploration-governor.test.ts \
-  test/cli-ownership-guard.test.ts \
-  test/dsh-plugin-bundle.test.ts \
-  test/gateway.test.ts \
-  test/pr5a-git-tracked-ignored.test.ts \
-  test/regressions/fault-fixture-replay.test.ts \
-  test/v3-cycle2-control-plane.test.ts
+sh scripts/test-offline.sh
 ```
 
-上面两条命令会编译 CLI（`dist/packages/cli/src/bin.js`）与宿主适配包，然后运行 8 个离线测试文件，覆盖预算治理、归属校验、推理网关、控制面、忽略文件边界和故障样例回放。`test/` 下其余测试涉及容器隔离与 CoW 快照，需要本机启动 Docker。
+构建会生成 `dist/packages/cli/src/bin.js` 和 DSH 插件包。[离线脚本](scripts/test-offline.sh) 将 `AEH_ROOT` 设为 `/nonexistent`，只运行完全独立的测试文件。直接运行 `pnpm test` 还会执行依赖真实 Docker 的测试。
 
 ### 运行一次受控任务
 
@@ -78,13 +79,13 @@ git -C /path/to/repo apply --check ./changes.patch
 
 完整命令（`continue`、`review`、`signoff`、`recover`、`checkpoint export/restore`、`export-fault-fixture`、交互式 `chat` 及退出码说明）见 [docs/CLI_USAGE.md](docs/CLI_USAGE.md)。
 
-## 评测与沙箱开销
+## 配对评测
 
-`hargent-runtime` 把执行和评测拆开。配套评测仓 [`agent-verdict`](https://github.com/kaiykk/agent-verdict) 只读取脱敏后的 WAL / 决策 JSONL 日志、checkpoint 和导出补丁，分别评估 `code pass`、`fresh verification evidence`、`policy compliance`、`full delivery` 以及单位可靠通过成本（`$/pass^k`）。
+55 局历史运行中，603 笔已结请求的缓存输入占 token 的 `89.69%`，占费用的 `7.54%`。输出只占 token 的 `3.89%`，却占费用的 `65.47%`。另两笔待核请求未计入比例。
 
-早期审计里常见两类问题：单元测试本身能过，却没有留下对应最终代码树的有效验证记录；或者本地命令跑出绿灯，独立验收时不通过。发布门禁用来拦住这类假绿灯，`fixed` 与 `adaptive` 的配对评测则用来检验预算感知策略的实际收益。实模型配对基准测试仍在进行，目前不宣称未经验证的通过率提升。runtime 写出 WAL 和决策 JSONL 前会剥离原始提示词、宿主路径和凭据，随后由 `agent-verdict` 投影为 OpenTelemetry spans。
+另有 30 局探索性配对运行，覆盖 Python、TypeScript 和 Go。最后一批 6 对任务中，4 局无效，只有 3 对两边都有效。动态组与固定组分别交付 `2/3` 和 `0/3`，共发出 27 和 39 次请求。若计入全部 6 对，交付差的下界为零，动态组已结费用也更高（`$0.2600` 对 `$0.2109`）。结论仍为 `HOLD_FORMAL_PROMOTE`，保留现有基线。
 
-一次性容器用 Copy-on-Write 快照加只读依赖投影压低验证开销，权威工作区逐字节不变。实测端到端一次性验证耗时在 macOS APFS 上从 7.4s 降到 1.4s（加速 `5.3–5.9×`），在 Linux ext4 上从 1.26s 降到 0.88s（加速 `1.43×`）。
+这些数字来自历史运行。仓内离线测试验证执行机制，无法复算线上账单。
 
 ## 仓库结构
 
@@ -99,9 +100,9 @@ git -C /path/to/repo apply --check ./changes.patch
 
 ## 路线图
 
-- `v0.1`（已完成）：核心运行时治理。包含隔离工作副本、`--network=none` 一次性 CoW sandbox、带 WAL 崩溃恢复的受控宿主写通道、目标级发布门禁、故障样例导出和确定性 checkpoint。
-- `v0.2`（进行中）：预算感知的测试时决策。在 WAL 预扣推理预算的约束下，通过 [`agent-verdict`](https://github.com/kaiykk/agent-verdict) 跑 `fixed` 与 `adaptive` 策略的实模型配对评测。
-- `v0.3`（规划中）：评测门控扩展。计划覆盖回合级 Context Engineering、只在 `$/pass^k` 净正收益时启用的 Scoped Memory、受现有 sandbox 和写授权约束的 MCP 接入层，以及直接读脱敏 JSONL 的轻量 Trace/Cost Viewer。
+- v0.1–v0.2 已实现工作区隔离、写入恢复、目标级验收和策略对照。
+- v0.3–v0.3.3 已加入动态决策、输出限额、宿主补验、预算预检和单次收尾。交付条件满足时，收尾提示要求先写交付结论。
+- 下一步扩大有效配对样本，检查公开补验遗漏的失败场景。
 
 ## 许可证
 

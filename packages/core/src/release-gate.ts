@@ -3,7 +3,7 @@ import { redactSecrets } from "./sanitize.js";
 import type { ExecutionState, VerificationState } from "./types.js";
 
 export type AcceptanceTargetKind = "build" | "behavioral_test" | "actionable_convention";
-export type AcceptanceTargetSource = "trusted_manifest" | "human_confirmed" | "supplementary_agent_test";
+export type AcceptanceTargetSource = "trusted_manifest" | "human_confirmed" | "supplementary_agent_test" | "host_supplementary";
 export interface TrustedAcceptanceTarget {
   readonly targetId: string;
   readonly clauseId: string;
@@ -17,6 +17,9 @@ export interface TrustedAcceptanceTarget {
 export interface TrustedRequirementManifest {
   readonly schemaVersion: 1;
   readonly targets: readonly TrustedAcceptanceTarget[];
+  readonly optionalTargets?: readonly TrustedAcceptanceTarget[];
+  readonly authorizedPublicTestRoot?: string;
+  readonly authorizedRunnerTemplate?: string;
   readonly humanSignoffClauses?: readonly string[];
 }
 export interface HumanSignoff {
@@ -40,11 +43,18 @@ function identifier(value: unknown): value is string {
 }
 
 export function validateTrustedManifest(value: unknown): TrustedRequirementManifest {
-  if (!fields(value, ["schemaVersion", "targets", "humanSignoffClauses"]) ||
+  if (!fields(value, ["schemaVersion", "targets", "humanSignoffClauses", "optionalTargets", "authorizedPublicTestRoot", "authorizedRunnerTemplate"]) ||
       value.schemaVersion !== 1 || !Array.isArray(value.targets))
     throw new Error("Invalid trusted manifest. Expected schemaVersion 1 and a targets array.");
   const ids = new Set<string>();
-  for (const t of value.targets) {
+  if ("optionalTargets" in value && !Array.isArray(value.optionalTargets)) throw new Error("Invalid optional targets.");
+  if ("authorizedPublicTestRoot" in value || "authorizedRunnerTemplate" in value) {
+    if (!text(value.authorizedPublicTestRoot) || !/^[a-zA-Z0-9_][a-zA-Z0-9_./-]*$/.test(value.authorizedPublicTestRoot) ||
+        value.authorizedPublicTestRoot.split("/").some(part => !part || part === "." || part === "..") ||
+        !text(value.authorizedRunnerTemplate)) throw new Error("Invalid public runner scope.");
+  }
+  const optional = (value.optionalTargets ?? []) as unknown[];
+  for (const t of [...value.targets, ...optional]) {
     if (!fields(t, ["targetId", "clauseId", "kind", "command", "testSelector", "expectedOutcome", "runnerVersion", "source"]) ||
         !identifier(t.targetId) || ids.has(t.targetId) || !identifier(t.clauseId) ||
         !(t.kind === "build" || t.kind === "behavioral_test" || t.kind === "actionable_convention") ||
@@ -52,6 +62,8 @@ export function validateTrustedManifest(value: unknown): TrustedRequirementManif
         ("runnerVersion" in t && !text(t.runnerVersion)) || t.expectedOutcome !== "pass" ||
         !(t.source === "trusted_manifest" || t.source === "human_confirmed"))
       throw new Error("Invalid trusted target or duplicate targetId.");
+    if (optional.includes(t) && (t.source !== "trusted_manifest" || t.kind !== "behavioral_test"))
+      throw new Error("Expected a trusted optional behavioral test.");
     ids.add(t.targetId);
   }
   const clauses = value.humanSignoffClauses;
@@ -128,6 +140,10 @@ export interface GateCheck {
 
 /** Command-free facts shared by live assessment, decision routing and static replay. */
 export interface ReleaseGateInput {
+  supplementaryVeto?: boolean;
+  vetoOnCurrentTree?: boolean;
+  needsRequiredRecheck?: boolean;
+  emptySummary?: boolean;
   specVersion: number;
   workspaceTreeSha: string;
   executionState: ExecutionState;
@@ -205,6 +221,9 @@ export function evaluateReleaseGate(input: ReleaseGateInput): ReleaseGateResult 
   if (input.workspaceDiverged || !input.workspaceTreeSha) integrity.push("WORKSPACE_DIVERGED");
   const { assertionWeakeningFindings } = input;
   integrity.push(...assertionWeakeningFindings);
+  if (input.supplementaryVeto) integrity.push("SUPPLEMENTARY_VETO");
+  if (input.needsRequiredRecheck) required.push("REQUIRED_RECHECK");
+  if (input.emptySummary) required.push("EMPTY_DELIVERY_SUMMARY");
   const rows = {
     buildAndBehavioral: row(failed ? "failed" : "needs_verification", required),
     evidenceIntegrity: row(recovery ? "blocked_recovery" : assertionWeakeningFindings.length ? "evidence_compromised" : "stale", integrity),

@@ -33,7 +33,7 @@ const VALUE_FLAGS = new Set([
   "effort",
   "upstream-url",
   "max-turns",
-  "max-requests",
+  "max-requests", "max-cost-usd", "max-output-tokens",
   "timeout-sec",
   "verify-timeout-sec",
   "memory-mb",
@@ -150,6 +150,8 @@ function printHelp(): void {
       "  --verify <cmd>             Run verification command in isolated snapshot sandbox after turn finishes",
       "  --verify-timeout-sec <n>   Timeout seconds for --verify command",
       "  --max-turns <n>            Max agent tool-loop turns before clean resumable pause (default: 200)",
+      "  --max-cost-usd <n>         Positive task cost ceiling in USD. Later turns may tighten it",
+      "  --max-output-tokens <n>    Positive per-request output ceiling. Later turns may tighten it",
       "  --max-requests <n>         Task inference cap (default 250). Later flags can further limit one turn",
       "  --timeout-sec <n>          Task wall cap (default 1800s), tighter turn cap, or standalone verify timeout",
       "  --memory-mb <n>            Container memory limit in MB (default: 2048)",
@@ -327,6 +329,7 @@ export function exitCodeForActionResult(res: TaskActionResult, verifyRequested: 
     if (
       lastTurn.stopReason === "paused_max_turns" ||
       lastTurn.stopReason === "paused_escalation" ||
+      lastTurn.stopReason === "paused_budget_limit" ||
       lastTurn.stopReason === "paused_request_limit" ||
       lastTurn.stopReason === "paused_timeout"
     ) {
@@ -416,6 +419,8 @@ export async function runCli(argv: string[]): Promise<number> {
         verifyTimeoutSec: getNumberFlag(flags, "verify-timeout-sec"),
         maxAgentTurns: getNumberFlag(flags, "max-turns"),
         maxRequests: getNumberFlag(flags, "max-requests"),
+        maxCostUsd: getNumberFlag(flags, "max-cost-usd"),
+        maxOutputTokens: getNumberFlag(flags, "max-output-tokens"),
         wallTimeoutSec: getNumberFlag(flags, "timeout-sec"),
         memoryMb: getNumberFlag(flags, "memory-mb"),
         cpus: getNumberFlag(flags, "cpus"),
@@ -451,6 +456,8 @@ export async function runCli(argv: string[]): Promise<number> {
         verifyTimeoutSec: getNumberFlag(flags, "verify-timeout-sec"),
         maxAgentTurns: getNumberFlag(flags, "max-turns"),
         maxRequests: getNumberFlag(flags, "max-requests"),
+        maxCostUsd: getNumberFlag(flags, "max-cost-usd"),
+        maxOutputTokens: getNumberFlag(flags, "max-output-tokens"),
         wallTimeoutSec: getNumberFlag(flags, "timeout-sec"),
         memoryMb: getNumberFlag(flags, "memory-mb"),
         cpus: getNumberFlag(flags, "cpus"),
@@ -656,6 +663,8 @@ export async function runCli(argv: string[]): Promise<number> {
         upstreamUrl: getStringFlag(flags, "upstream-url"),
         allowLocalUpstream: flags["allow-local-upstream"] === true ? true : undefined,
         maxRequests: getNumberFlag(flags, "max-requests"),
+        maxCostUsd: getNumberFlag(flags, "max-cost-usd"),
+        maxOutputTokens: getNumberFlag(flags, "max-output-tokens"),
         maxAgentTurns: getNumberFlag(flags, "max-turns"),
         wallTimeoutSec: getNumberFlag(flags, "timeout-sec"),
         verifyTimeoutSec: getNumberFlag(flags, "verify-timeout-sec"),

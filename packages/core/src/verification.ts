@@ -202,6 +202,7 @@ function deriveExecutionState(task: TaskRecord): ExecutionState {
     lastTurn.stopReason === "paused_signal" ||
     lastTurn.stopReason === "paused_max_turns" ||
     lastTurn.stopReason === "paused_escalation" ||
+    lastTurn.stopReason === "paused_budget_limit" ||
     lastTurn.stopReason === "paused_request_limit" ||
     lastTurn.stopReason === "paused_timeout"
   ) {
@@ -211,6 +212,7 @@ function deriveExecutionState(task: TaskRecord): ExecutionState {
 }
 
 function isReusableTestCommandRecord(v: VerificationRecord): boolean {
+  if (v.targetSource === "host_supplementary") return false;
   const isSuite = v.verificationKind === "test_suite" || (!v.verificationKind && resultState(v) === "test_pass");
   return isSuite && v.outcome !== "no_tests" && !v.zeroTestsDetected && !v.snapshotMismatch;
 }
@@ -309,9 +311,26 @@ export function buildReleaseGateInput(
   const targets = manifest?.targets.map(({ targetId, clauseId, kind, source }) => ({ targetId, clauseId, kind, source })) ?? [];
   const verifications: ReleaseGateInput["verifications"] = [];
   const legacy = new Set<string>();
-  const last = task.verifications.findLast(v => v.targetSource !== "supplementary_agent_test");
+  const last = task.verifications.findLast(v => v.targetSource !== "supplementary_agent_test" && v.targetSource !== "host_supplementary");
+  const vetoes = new Map<string, string>();
+  const recheck = new Set<string>();
+  const stale = new Set(task.staleVerificationIds);
   for (const v of task.verifications) {
-    const state = resultState(v);
+    const state = v.streamComplete === false && v.outcome === "passed" ? "failed" : resultState(v);
+    // Keep indices aligned with the immutable verification history. An inconclusive
+    // execution invalidates all earlier targets, including convention checks.
+    if (v.targetSource === "host_supplementary" && v.specVersion === specVersion) {
+      const key = v.checkDigest ?? commandTargetId(v.command);
+      if (v.checkOutcome === "FAILED_ASSERTION") vetoes.set(key, v.workspaceDigest);
+      if (v.workspaceDigest === workspaceTreeSha && v.requirementsDigest === requirements) {
+        if (v.checkOutcome === "PASSED" && state === "test_pass" && v.streamComplete &&
+            vetoes.get(key) !== workspaceTreeSha) vetoes.delete(key);
+        if (v.checkOutcome !== "PASSED" && v.checkOutcome !== "FAILED_ASSERTION") {
+          for (const prior of verifications) prior.specVersion = 0;
+          for (const t of targets) recheck.add(t.targetId);
+        }
+      }
+    }
     const target = manifest?.targets.find(t => t.targetId === v.targetId && t.source === v.targetSource &&
       t.kind === v.targetKind && targetCommand(t) === v.command);
     const targetId = target?.targetId ?? commandTargetId(v.command);
@@ -323,8 +342,12 @@ export function buildReleaseGateInput(
         ((state === "timed_out" || state === "interrupted") && observeToolAction("shell", v.command).canReportTests))) legacy.add(targetId);
     const tree = v.snapshotMismatch ? v.expectedWorkspaceDigest : v.workspaceDigest;
     // Missing requirement metadata on a pre-WAL failure can veto, never certify.
-    const bound = (v.requirementsDigest === requirements || (!manifest && !v.requirementsDigest && state === "failed")) &&
+    const bound = !stale.has(v.id) && (v.requirementsDigest === requirements || (!manifest && !v.requirementsDigest && state === "failed")) &&
       (!v.workspaceTreeSha || v.workspaceTreeSha === tree);
+    if (target && stale.has(v.id) && v.specVersion === specVersion && tree === workspaceTreeSha)
+      recheck.add(targetId);
+    if (target && bound && v.specVersion === specVersion && tree === workspaceTreeSha)
+      recheck.delete(targetId);
     verifications.push({
       targetId, source, state, passedTests: v.passedTests, zeroTestsDetected: v.zeroTestsDetected,
       specVersion: bound ? v.specVersion ?? 1 : 0, workspaceTreeSha: tree ?? "",
@@ -334,6 +357,10 @@ export function buildReleaseGateInput(
     targets.push({ targetId, clauseId: "", kind: "behavioral_test", source: "human_confirmed" });
   return {
     specVersion, workspaceTreeSha, executionState: deriveExecutionState(task), hasDiff,
+    ...(vetoes.size && { supplementaryVeto: true, vetoOnCurrentTree: [...vetoes.values()].includes(workspaceTreeSha) }),
+    ...(recheck.size && { needsRequiredRecheck: true }),
+    ...(task.dynamicDecision && task.status === "awaiting_input" && !task.turns.at(-1)?.assistantSummary.trim() &&
+      { emptySummary: true }),
     protocolViolation: task.protocolViolationsTotal > 0,
     workspaceDiverged: !!task.lastKnownWorkspaceFingerprint && task.lastKnownWorkspaceFingerprint !== workspaceTreeSha,
     targets, manifestBound: !!manifest, verifications,
@@ -354,7 +381,7 @@ function resolveVerification(task: TaskRecord, currentWorkspaceDigest?: string,
     currentWorkspaceDigest !== task.lastKnownWorkspaceFingerprint;
   const history = task.verifications;
   const latestVerification = history.at(-1);
-  const latestPassedVerification = history.findLast(v => resultState(v) === "test_pass");
+  const latestPassedVerification = history.findLast(v => v.targetSource !== "host_supplementary" && resultState(v) === "test_pass");
   // Prefer the latest unresolved target to an unrelated green test.
   const checks = input.verifications;
   const current = (i: number) => checks[i]!.source !== "supplementary_agent_test" &&
@@ -374,7 +401,7 @@ function resolveVerification(task: TaskRecord, currentWorkspaceDigest?: string,
   else {
     const result = resultState(target);
     if (result !== "test_pass") state = result;
-    else state = matching && !workspaceDiverged && gate.rows.buildAndBehavioral.passed ? "verified_current" : "stale";
+    else state = matching && !workspaceDiverged && !input.supplementaryVeto && gate.rows.buildAndBehavioral.passed ? "verified_current" : "stale";
   }
 
   const reasons: VerificationInvalidationReason[] = [];

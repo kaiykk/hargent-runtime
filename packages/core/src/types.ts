@@ -1,5 +1,15 @@
 import type { AcceptanceTargetKind, AcceptanceTargetSource, HumanSignoff, ReleaseGateResult, TrustedRequirementManifest } from "./release-gate.js";
 
+export type CompletionPreview = Exclude<ReleaseGateResult["deliveryAction"], "BLOCKED">;
+
+export interface Finalization {
+  specVersion: number;
+  workspaceTreeSha: string;
+  priorDeliverableR4OnTree: CompletionPreview;
+  finalizeOnlyArmedOnTree: boolean;
+  consumed: boolean;
+}
+
 export type TaskLifecycleStatus =
   | "created"
   | "running"
@@ -16,6 +26,7 @@ export type TurnStopReason =
   | "paused_signal"
   | "paused_max_turns"
   | "paused_escalation"
+  | "paused_budget_limit"
   | "paused_request_limit"
   | "paused_timeout"
   | "aborted"
@@ -23,6 +34,8 @@ export type TurnStopReason =
   | "error";
 
 export type TurnErrorCategory =
+  | "upstream_budget_exceeded"
+  | "local_budget_limit"
   | "local_request_limit"
   | "protocol_violation"
   | "upstream_auth"
@@ -54,6 +67,17 @@ export type VerificationKind = "test_suite" | "command_only";
 export type VerificationInterruptSignal = "SIGINT" | "SIGTERM" | "ABORT";
 
 export interface VerificationRecord {
+  streamComplete?: boolean;
+  rawOutputBytes?: number;
+  rawOutputDigest?: string;
+  assertionErrorDetected?: boolean;
+  checkOutcome?: SupplementaryOutcome;
+  checkDigest?: string;
+  failureSignature?: string;
+  postWorkspaceDigest?: string;
+  postCodeTreeDigest?: string;
+  containerStopConfirmed?: boolean;
+  snapshotCleaned?: boolean;
   targetId?: string;
   targetKind?: AcceptanceTargetKind;
   targetSource?: AcceptanceTargetSource;
@@ -125,8 +149,11 @@ export interface SourceDriftInfo {
 export interface TaskRecord {
   /** Source provenance may belong to a different machine after restore. */
   detachedSource?: boolean;
+  dynamicDecision?: boolean;
+  /** Derived from the ordered WAL, not from final workspace bytes. */
+  staleVerificationIds?: string[];
   policy?: import("./decision-engine.js").DecisionPolicy;
-  localBudget?: { maxRequests: number; maxWallSec: number };
+  localBudget?: { maxRequests: number; maxWallSec: number; maxCostUsd?: number; maxOutputTokens?: number };
   trustedManifest?: TrustedRequirementManifest;
   humanSignoffs?: HumanSignoff[];
   specVersion?: number;
@@ -287,3 +314,18 @@ export interface SanitizedTaskEvent {
   turn?: number;
   details: Record<string, unknown>;
 }
+
+export interface ClauseWorkingSet {
+  clauseId: string;
+  candidateFileIds: string[];
+  readUnits: string[];
+  hasValidWriteGrant: boolean;
+  behaviorHypothesis: string;
+  expectedDistinguishingBehavior: string;
+  authorizedPublicCheckRef?: string;
+  gapStatus: "COVERED_BY_REQUIRED" | "UNCOVERED_WITH_AUTHORIZED_SIBLING" | "UNCOVERED_NO_AUTHORIZED_CHECK";
+}
+
+export type SupplementaryOutcome = "PASSED" | "FAILED_ASSERTION" | "INCONCLUSIVE_TIMEOUT" |
+  "INCONCLUSIVE_ZERO_TESTS" | "SKIPPED_NO_CANDIDATE" | "SKIPPED_UNSUPPORTED_RUNNER" |
+  "SKIPPED_WALL_BUDGET" | "RECOVERY_REQUIRED";

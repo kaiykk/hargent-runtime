@@ -8,6 +8,7 @@ import {
   checkWriteAuthorization, issueWriteAuthorizationGrant, syncDirectory, validWritePath,
   type TaskRecord, type TaskStore, type WriteOperation,
 } from "../../core/src/index.js";
+import { computeWorkspaceDigest } from "./workspace-manager.js";
 import { pinRoot, readRegular, target } from "./pre-image.js";
 
 interface WriteRequest {
@@ -23,6 +24,8 @@ const baseline = (task: TaskRecord) => task.lastAdoptedExternalChange?.adoptedDi
 
 /** One instance per locked turn. Only DurableActions can open a write intent. */
 export class AuthorizedWriter {
+  onRead?: (rel: string, bytes: Buffer, start: number) => boolean;
+  private began = false;
   private readonly root;
   private readonly identity;
   private readonly context;
@@ -40,6 +43,19 @@ export class AuthorizedWriter {
     this.identity = pinRoot(this.root, state.task.workspaceRoot);
     this.context = { taskId, baseTreeSha: baseline(state.task), specVersion: state.specVersion,
       readOnlyTurn: state.task.readOnlyTurn ?? false };
+    // Rehydrate only an existing host grant backed by an explicit read on this
+    // exact tree. guard() still checks the original file hash before mutation.
+    if (state.task.dynamicDecision && state.task.policy === "adaptive" && state.explicitReads.size) {
+      const tree = computeWorkspaceDigest(this.root, state.task.workspaceBaseCommit);
+      for (const [id, proof] of state.explicitReads) {
+        const grant = state.authorizations.get(id);
+        const path = grant?.effectiveAllowGlobs[0];
+        if (!grant || !path?.literal || grant.effectiveAllowGlobs.length !== 1 || proof.workspaceDigest !== tree ||
+            !checkWriteAuthorization(grant, path.pattern, "edit", { ...this.context, authorizations: state.authorizations })) continue;
+        this.localized.set(path.pattern, id);
+        this.recordFileRead(path.pattern, proof.fileDigest);
+      }
+    }
   }
 
   private relative(raw: string) {
@@ -59,19 +75,25 @@ export class AuthorizedWriter {
   }
 
   /** Only successful explicit reads propose a literal scope. Deletion needs a separate request. */
-  private proposeWriteScope(rel: string) {
+  private proposeWriteScope(rel: string, fileDigest: string) {
     const { taskId, specVersion, baseTreeSha, readOnlyTurn } = this.context;
     if (readOnlyTurn) return;
     const state = this.store.project(taskId);
     if (state.task.readOnlyTurn || state.specVersion !== specVersion || baseline(state.task) !== baseTreeSha) return;
     const previous = this.localized.get(rel);
-    if (previous && state.authorizations.has(previous)) return;
+    const explicitRead = this.onRead ? { workspaceDigest: computeWorkspaceDigest(this.root, state.task.workspaceBaseCommit), fileDigest } : undefined;
+    const existing = previous && state.authorizations.get(previous);
+    if (existing) {
+      if (explicitRead && state.explicitReads.get(existing.grantId)?.workspaceDigest !== explicitRead.workspaceDigest)
+        this.store.append(taskId, { type: "AUTH_GRANTED", grant: existing, explicitRead });
+      return;
+    }
     const grant = issueWriteAuthorizationGrant({
       ...this.context, hostPolicy: state.task.writePolicy ?? { allowGlobs: ["**"] },
       proposal: { proposedPaths: [rel], operations: ["write", "edit"], rationale: "Localized by explicit read" },
     });
     if (!grant.effectiveAllowGlobs.length) return;
-    this.store.append(taskId, { type: "AUTH_GRANTED", grant });
+    this.store.append(taskId, { type: "AUTH_GRANTED", grant, explicitRead });
     this.localized.set(rel, grant.grantId);
   }
 
@@ -107,6 +129,7 @@ export class AuthorizedWriter {
     this.store.assertWriter(taskId);
     const state = this.store.project(taskId);
     const create = operation === "write" && (createOnly ?? (!this.reads.has(rel) && expected === undefined));
+    if (this.onRead && !this.reads.has(rel)) throw new Error("READ_REQUIRED: inspect the target before writing.");
     if (create && expected !== undefined) throw new Error("CREATE_CONFLICT: unexpected prior hash.");
     if (state.task.readOnlyTurn || this.context.readOnlyTurn) throw new Error("READ_ONLY_TURN");
     if (this.context.specVersion !== state.specVersion || this.context.baseTreeSha !== baseline(state.task))
@@ -130,6 +153,7 @@ export class AuthorizedWriter {
     const parent = path.dirname(file);
     const staging = path.posix.join(path.posix.dirname(rel), ".hargent-" + randomUUID());
     // The temporary name is part of the pre-image so a crash before rename is reversible.
+    this.began = true;
     this.begin(operation === "delete" ? [rel] : [rel, staging], grant.grantId);
     const intent = this.store.project(taskId).pendingIntent;
     if (intent?.sideEffectClass !== "workspace_write" || !intent.preImageRef || intent.grantId !== grant.grantId)
@@ -186,12 +210,12 @@ export class AuthorizedWriter {
     const access = async (file: string) => {
       if (!this.inspect(this.relative(file)).st) throw Object.assign(new Error("Missing file"), { code: "ENOENT" });
     };
-    let inspected: { rel: string; digest: string } | undefined;
+    let inspected: { rel: string; digest: string; bytes: Buffer } | undefined;
     const read: Tool = createReadToolDefinition(cwd, { operations: {
       access, readFile: async file => {
         const rel = this.relative(file);
         const bytes = readRegular(this.inspect(rel).file);
-        inspected = { rel, digest: sha(bytes) };
+        inspected = { rel, digest: sha(bytes), bytes };
         return bytes;
       },
     } });
@@ -199,9 +223,16 @@ export class AuthorizedWriter {
     const readTool: Tool = { ...read, execute: async (...args) => {
       inspected = undefined;
       const result = await read.execute(...args);
-      const record = inspected as { rel: string; digest: string } | undefined;
+      const record = inspected as { rel: string; digest: string; bytes: Buffer } | undefined;
       if (record && !result.isError && !args[2]?.aborted) {
-        this.proposeWriteScope(record.rel);
+        if (this.onRead) {
+          const { offset, limit } = args[1] as { offset?: number; limit?: number };
+          const start = Math.max(1, Math.trunc(offset ?? 1));
+          const selected = record.bytes.toString().split("\n").slice(start - 1,
+            limit === undefined ? undefined : start - 1 + limit).join("\n");
+          if (!this.onRead(record.rel, Buffer.from(selected), start)) return result;
+        }
+        this.proposeWriteScope(record.rel, record.digest);
         this.recordFileRead(record.rel, record.digest);
       }
       return result;
@@ -222,11 +253,26 @@ export class AuthorizedWriter {
       const tool: Tool = definition(op, { path: "" });
       return { ...tool, name, parameters: { ...tool.parameters, properties: {
         ...tool.parameters.properties, ...guards, ...(op === "write" && { createOnly: { type: "boolean" } }),
-      } }, execute: (id, input, signal, update, ctx) => {
-        const args = input as WriteRequest;
-        this.relative(args.path);
-        const bound: Tool = definition(op, args);
-        return bound.execute(id, args, signal, update, ctx);
+      } }, execute: async (id, input, signal, update, ctx) => {
+        const snapshot = () => {
+          pinRoot(this.root, this.identity);
+          return computeWorkspaceDigest(this.root, this.task.workspaceBaseCommit);
+        };
+        const preWorkspaceDigest = snapshot();
+        this.began = false;
+        try {
+          const args = input as WriteRequest;
+          this.relative(args.path);
+          const bound: Tool = definition(op, args);
+          return await bound.execute(id, args, signal, update, ctx);
+        } catch (error) {
+          if (!this.began && error instanceof Error) {
+            const postWorkspaceDigest = snapshot();
+            if (preWorkspaceDigest === postWorkspaceDigest)
+              Object.assign(error, { writeOutcome: "denied_pre_write", preWorkspaceDigest, postWorkspaceDigest });
+          }
+          throw error;
+        }
       } };
     };
     return [readTool, mutation("write", "write"), mutation("edit", "edit"),

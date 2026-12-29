@@ -553,7 +553,7 @@ describe("Hargent CLI rework regression: requirements binding, inference errors,
     expect(jRec.task.turns[0].stopReason).toBe("completed");
 
     // 5. Turn 2 fatal HTTP 500 (upstream_server) blocks export on previously verified task!
-    // (Errata: 2009e1b mislabeled this HTTP 500 case as upstream_unreachable; dedicated closed-port
+    // (Errata: an earlier test mislabeled this HTTP 500 case as upstream_unreachable; dedicated closed-port
     //  upstream_unreachable and mid-stream SSE break tests live in the B1 test block below.)
     const srvSwitch = await startCustomServer((idx, _req, res) => {
       if (idx === 0) {

@@ -1,6 +1,8 @@
 import crypto from "node:crypto";
 import http from "node:http";
 import {
+  actualNano, capNano, clampOutput, hasCompleteUsage, nanoToUsd, parseUsageObject, reserveNano,
+  standardRates, type Rates, type Usage,
   buildUpstreamEndpointUrl,
   isAllowedInferencePath,
   redactSecrets,
@@ -23,15 +25,22 @@ export interface UpstreamFailureInfo {
   requestIndex: number;
   timestamp: string;
   status: number;
+  deterministicBudgetRejection?: boolean;
   category: TurnErrorCategory;
   message: string;
 }
 
 export interface CliRestrictedGatewayOptions {
   upstream: ValidatedUpstreamConfig;
+  /** Opt in explicitly. A generic loopback test endpoint is not an evaluation gateway. */
+  localAehGateway?: boolean;
   allowedModels?: string[];
   maxRequests?: number;
   maxWallSec?: number;
+  maxCostUsd?: number;
+  maxOutputTokens?: number;
+  committedCostNano?: () => number;
+  onDeterministicBudgetRejection?: (failure: UpstreamFailureInfo) => void;
   requestSeqOffset?: number;
   reserveRequest?: (info: RequestReservation) => LocalCap | undefined;
   settleRequest?: (info: RequestSettlement) => void;
@@ -45,6 +54,32 @@ export interface ProtocolViolation {
   timestamp: string;
   reason: string;
   path: string;
+}
+
+const budgetCodes = new Set(["BUDGET_EXCEEDED", "RUN_REQUEST_LIMIT_EXCEEDED", "TASK_BUDGET_EXCEEDED",
+  "STAGE_BUDGET_EXCEEDED", "PROJECT_BUDGET_EXCEEDED", "RETRY_RESERVE_PROTECTED"]);
+const zeroCharge = new Set([400, 401, 403, 404, 405, 422, 429]);
+const preConnect = new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH"]);
+
+function confirmedPreConnect(error: unknown) {
+  for (let depth = 0; depth < 6 && error && typeof error === "object"; depth++) {
+    const { name, code, cause } = error as { name?: string; code?: string; cause?: unknown };
+    if (name === "AbortError" || name === "TimeoutError") return false;
+    if (typeof code === "string") return preConnect.has(code);
+    error = cause;
+  }
+  return false;
+}
+
+function budgetRejected(body: string, preview: string) {
+  let message = preview;
+  try {
+    const error = JSON.parse(body)?.error;
+    if (budgetCodes.has(error?.code)) return true;
+    if (typeof error?.message === "string") message = error.message;
+  } catch { /* Some gateways return a plain-text error. */ }
+  const detail = message.trimStart().replace(/^(?:(?:upstream\s+returned\s+)?http\s+)?429\s*[:-]\s*/i, "");
+  return budgetCodes.has(detail.split(/\b/, 1)[0] ?? "");
 }
 
 const SSE_TERMINAL_DRAIN_TIMEOUT_MS = 3_000;
@@ -136,8 +171,23 @@ export class CliRestrictedGateway {
 
   private boundPort = 0;
   private requestCount = 0;
+  private originRequestId?: string;
+  private retryIndex = 0;
+
+  /** Pi emits this only for a real session retry. Identical prompts are not retries. */
+  public noteRetry(attempt: number): void {
+    if (this.originRequestId && Number.isSafeInteger(attempt) && attempt > 0) this.retryIndex = attempt;
+  }
   private localRequestCapHit = false;
   private lastUpstreamFailure: UpstreamFailureInfo | null = null;
+  private deterministicBudgetFailure?: UpstreamFailureInfo;
+  private budgetHandler?: (failure: UpstreamFailureInfo) => void;
+  private pendingFinalize?: { id: string; scope: NonNullable<RequestReservation["consumeFinalization"]> };
+  private readonly inFlightSettlements = new Set<Promise<void>>();
+  private rates: Rates = standardRates;
+  private localCostNano = 0;
+  private lastBound?: { sentBytes: number; limit: number };
+  private stopping = false;
   private readonly protocolViolations: ProtocolViolation[] = [];
   private readonly handlers = new Set<Promise<void>>();
   private readonly inFlightControllers = new Set<AbortController>();
@@ -167,6 +217,40 @@ export class CliRestrictedGateway {
       socket.write("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
       socket.destroy();
     });
+  }
+
+  public setRates(rates: Rates) {
+    actualNano({ cacheHitTokens: 0, cacheMissTokens: 0, outputTokens: 0 }, rates);
+    this.rates = { ...rates };
+  }
+
+  public estimatedNextReserveUsd(batchDeltaBytes: number) {
+    if (!this.lastBound || this.options.maxCostUsd === undefined) return;
+    return nanoToUsd(reserveNano(this.lastBound.sentBytes + batchDeltaBytes, this.lastBound.limit, this.rates));
+  }
+
+  // Bind only the intended Pi payload. The one-use local id is stripped before
+  // validation, accounting and dispatch, like all caller correlation fields.
+  public registerFinalization(scope: NonNullable<RequestReservation["consumeFinalization"]>) {
+    const id = crypto.randomUUID();
+    this.pendingFinalize = { id, scope };
+    return id;
+  }
+
+  public getDeterministicBudgetFailure() { return this.deterministicBudgetFailure; }
+
+  public setBudgetHandler(handler?: (failure: UpstreamFailureInfo) => void) {
+    this.budgetHandler = handler;
+  }
+
+  public async waitForPendingSettlements(timeoutMs = SSE_TERMINAL_DRAIN_TIMEOUT_MS) {
+    if (!this.inFlightSettlements.size) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([Promise.all(this.inFlightSettlements), new Promise<void>(resolve => {
+        timer = setTimeout(resolve, Math.min(timeoutMs, SSE_TERMINAL_DRAIN_TIMEOUT_MS));
+      })]);
+    } finally { clearTimeout(timer); }
   }
 
   public setLocalCapHandler(handler?: (reason: LocalCap) => void): void {
@@ -230,12 +314,18 @@ export class CliRestrictedGateway {
     if (Date.now() >= this.deadlineMs || Number.isNaN(this.deadlineMs)) return "paused_timeout";
   }
 
-  private hitCap(reason: LocalCap, res?: http.ServerResponse) {
+  private hitCap(reason: LocalCap, res?: http.ServerResponse, reservation?: RequestReservation) {
+    const budget = reason === "paused_budget_limit";
     const requests = reason === "paused_request_limit";
-    const code = requests ? "LOCAL_REQUEST_CAP_EXCEEDED" : "LOCAL_WALL_CAP_EXCEEDED";
+    const code = budget ? "LOCAL_BUDGET_CAP_EXCEEDED" : requests ? "LOCAL_REQUEST_CAP_EXCEEDED" : "LOCAL_WALL_CAP_EXCEEDED";
     if (requests) this.localRequestCapHit = true;
     if (res) this.sendJsonError(res, 422, code, "Local task budget exhausted.");
-    this.emitAudit(requests ? "request_cap_reached" : "wall_cap_reached", {
+    if (budget) this.emitAudit("budget_cap_reached", {
+      committedCostUsd: nanoToUsd(this.options.committedCostNano?.() ?? this.localCostNano),
+      maxCostUsd: this.options.maxCostUsd, requestBytes: reservation?.requestBytes,
+      reserveUpperBoundUsd: reservation?.reserveUpperBoundUsd,
+    });
+    else this.emitAudit(requests ? "request_cap_reached" : "wall_cap_reached", {
       maxRequests: this.maxRequests, requestCount: this.requestCount,
     });
     if (requests) this.options.onLocalRequestCapReached?.();
@@ -262,6 +352,8 @@ export class CliRestrictedGateway {
   }
 
   public async stop(): Promise<void> {
+    this.stopping = true;
+    await this.waitForPendingSettlements();
     this.abortInFlightRequests();
     if (typeof this.server.closeAllConnections === "function") {
       this.server.closeAllConnections();
@@ -343,6 +435,12 @@ export class CliRestrictedGateway {
       return;
     }
 
+    const locked = () => {
+      if (!this.deterministicBudgetFailure) return false;
+      this.sendJsonError(res, 422, "DETERMINISTIC_BUDGET_REJECTED", "Upstream budget exhausted.");
+      return true;
+    };
+    if (locked()) return;
     const chunks: Buffer[] = [];
     for await (const chunk of req) {
       chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
@@ -361,6 +459,29 @@ export class CliRestrictedGateway {
       return;
     }
 
+    const pending = this.pendingFinalize;
+    const finalize = pending && pending.id === parsedBody.request_attempt_id ? pending.scope : undefined;
+    if (finalize) this.pendingFinalize = undefined;
+    if (finalize && parsedBody.tool_choice !== "none") {
+      this.sendJsonError(res, 422, "INVALID_FINALIZATION", "Expected a text-only request.");
+      return;
+    }
+    // Always strip caller-supplied correlation, including AEH's metadata fallback.
+    let stripped = false;
+    for (const bag of [parsedBody, parsedBody.metadata]) {
+      if (!bag || typeof bag !== "object") continue;
+      for (const key of ["request_attempt_id", "requestAttemptId", "attempt_index", "attemptIndex", "origin_request_id", "originRequestId"]) {
+        if (!Object.hasOwn(bag, key)) continue;
+        delete (bag as Record<string, unknown>)[key];
+        stripped = true;
+      }
+    }
+    const { maxCostUsd, maxOutputTokens } = this.options;
+    const bound = clampOutput(parsedBody, maxOutputTokens);
+    if (!bound && (maxCostUsd !== undefined || maxOutputTokens !== undefined)) {
+      this.sendJsonError(res, 422, "UNBOUNDED_REQUEST_COST", "Expected a positive integer output limit.");
+      return;
+    }
     const validation = validateInferenceWirePayload(
       urlPath,
       parsedBody,
@@ -379,6 +500,12 @@ export class CliRestrictedGateway {
       return;
     }
 
+    const canonical = JSON.stringify(parsedBody);
+    const wireBodyString = stripped || bound?.changed ? canonical : rawBody;
+    const sentBytes = Buffer.byteLength(wireBodyString);
+    const reserve = bound ? reserveNano(sentBytes, bound.limit, this.rates, Buffer.byteLength(canonical)) : 0;
+    await this.waitForPendingSettlements();
+    if (locked() || this.stopping || res.destroyed) return;
     if (this.persistenceError) throw this.persistenceError;
     const cap = this.exhausted();
     if (cap) { this.hitCap(cap, res); return; }
@@ -387,16 +514,40 @@ export class CliRestrictedGateway {
     const requestId = crypto.randomUUID();
     const requestIndex = this.requestCount + 1;
     const requestSeq = (this.options.requestSeqOffset ?? 0) + requestIndex;
-    const refused = this.options.reserveRequest?.({ requestId, requestSeq, reservedAt: new Date(start).toISOString(),
-      wallElapsedSec: (start - this.startedMs) / 1000 });
-    if (refused) { this.hitCap(refused, res); return; }
+    const upstreamUrl = buildUpstreamEndpointUrl(this.upstream, validation.protocol);
+    const correlate = this.options.localAehGateway === true && this.upstream.upstreamMode === "local_test_gateway" &&
+      ["127.0.0.1", "localhost", "[::1]"].includes(new URL(upstreamUrl).hostname);
+    const attemptIndex = this.retryIndex;
+    const originRequestId = attemptIndex && this.originRequestId ? this.originRequestId : requestId;
+    const reservation: RequestReservation = { requestId, requestSeq, requestBytes: sentBytes,
+      ...(bound && { effectiveMaxOutputTokens: bound.limit, reserveUpperBoundUsd: nanoToUsd(reserve) }),
+      ...(finalize && { consumeFinalization: finalize }),
+      ...(correlate && { attemptIndex, originRequestId }), reservedAt: new Date(start).toISOString(),
+      wallElapsedSec: (start - this.startedMs) / 1000 };
+    const refused = this.options.reserveRequest ? this.options.reserveRequest(reservation) :
+      maxCostUsd !== undefined && reserve > capNano(maxCostUsd) - this.localCostNano ? "paused_budget_limit" : undefined;
+    if (refused) { this.hitCap(refused, res, reservation); return; }
+    this.localCostNano += reserve;
+    if (bound) this.lastBound = { sentBytes, limit: bound.limit };
+    let release!: () => void;
+    const settlement = new Promise<void>(resolve => { release = resolve; });
+    this.inFlightSettlements.add(settlement);
+    const usage: Usage = { cacheHitTokens: 0, cacheMissTokens: 0, outputTokens: 0 };
+    let noCharge = true;
+    let settled = false;
     this.requestCount = requestIndex;
     let httpStatus: number | undefined;
-    const upstreamUrl = buildUpstreamEndpointUrl(this.upstream, validation.protocol);
+    this.originRequestId = originRequestId;
+    this.retryIndex = 0;
 
     const upstreamHeaders: Record<string, string> = {
       "content-type": "application/json",
     };
+    if (correlate) {
+      upstreamHeaders["x-aeh-request-attempt-id"] = requestId;
+      upstreamHeaders["x-aeh-attempt-index"] = String(attemptIndex);
+      upstreamHeaders["x-aeh-origin-request-id"] = originRequestId;
+    }
     if (validation.protocol === "openai-completions") {
       upstreamHeaders.authorization = `Bearer ${this.upstream.apiKey}`;
     } else {
@@ -457,15 +608,17 @@ export class CliRestrictedGateway {
       });
       // Persistence itself may have used the last wall milliseconds.
       if (Date.now() >= this.deadlineMs) { this.hitCap("paused_timeout", res); return; }
+      noCharge = false;
       const upstreamRes = await fetch(upstreamUrl, {
         redirect: "error",
         method: "POST",
         headers: upstreamHeaders,
-        body: rawBody,
+        body: wireBodyString,
         signal: ac.signal,
       });
 
       httpStatus = upstreamRes.status;
+      noCharge = zeroCharge.has(httpStatus);
       const forwardHeaders: Record<string, string> = {};
       const ct = upstreamRes.headers.get("content-type");
       if (ct) forwardHeaders["content-type"] = ct;
@@ -479,44 +632,40 @@ export class CliRestrictedGateway {
           const isSse = (ct?.toLowerCase().includes("text/event-stream") ?? false);
           if (upstreamRes.body) {
             const reader = upstreamRes.body.getReader();
-            const sseDecoder = isSse ? new TextDecoder() : null;
-            let sseLineBuffer = "";
+            const decoder = new TextDecoder();
+            let buffer = "";
+            const protocol = validation.protocol;
+            const parse = (text: string) => {
+              if (isSse) {
+                if (isSseTerminalLine(text, protocol)) sawSseTerminal = true;
+                if (!text.trimStart().startsWith("data:")) return;
+                text = text.trimStart().slice(5).trim();
+                if (text === "[DONE]") { usage.sawDone = true; return; }
+              }
+              try { parseUsageObject(protocol, JSON.parse(text), usage); }
+              catch { /* Non-JSON events are not usage evidence. */ }
+            };
             try {
               while (true) {
                 const { done, value } = await reader.read();
-                if (done) break;
-                if (downstreamClosedAfterTerminal) {
-                  // Quietly drain remaining upstream bytes to clean EOF without writing to closed res.
-                  continue;
+                if (done) {
+                  parse(buffer + decoder.decode());
+                  settled = !ac.signal.aborted && hasCompleteUsage(protocol, usage, isSse);
+                  break;
                 }
+                buffer += decoder.decode(value, { stream: true });
+                if (isSse) {
+                  const lines = buffer.split("\n");
+                  buffer = lines.pop() ?? "";
+                  for (const line of lines) parse(line);
+                  if (!sawSseTerminal && isSseTerminalLine(buffer, protocol)) sawSseTerminal = true;
+                }
+                if (downstreamClosedAfterTerminal) continue;
                 if (res.writableEnded || res.destroyed) {
-                  if (sawSseTerminal) {
-                    startGracefulDrainAfterTerminal();
-                    continue;
-                  }
+                  if (sawSseTerminal) { startGracefulDrainAfterTerminal(); continue; }
                   clientAbortedDuringStream = true;
                   cancelUpstream();
                   break;
-                }
-                if (sseDecoder && !sawSseTerminal) {
-                  sseLineBuffer += sseDecoder.decode(value, { stream: true });
-                  const lines = sseLineBuffer.split("\n");
-                  sseLineBuffer = lines.pop() ?? "";
-                  for (const line of lines) {
-                    if (isSseTerminalLine(line, validation.protocol)) {
-                      sawSseTerminal = true;
-                      sseLineBuffer = "";
-                      break;
-                    }
-                  }
-                  if (
-                    !sawSseTerminal &&
-                    sseLineBuffer &&
-                    isSseTerminalLine(sseLineBuffer, validation.protocol)
-                  ) {
-                    sawSseTerminal = true;
-                    sseLineBuffer = "";
-                  }
                 }
                 res.write(Buffer.from(value));
               }
@@ -539,30 +688,36 @@ export class CliRestrictedGateway {
         }
       } else {
         const errBodyText = await upstreamRes.text().catch(() => "");
-        const category = classifyUpstreamStatus(upstreamRes.status);
-        const sanitizedMsg = redactSecrets(
-          `Upstream returned HTTP ${upstreamRes.status}${errBodyText ? `: ${errBodyText.slice(0, 300)}` : ""}`,
-          [this.upstream.apiKey, this.bridgeToken],
-        );
+        const preview = Buffer.from(redactSecrets(errBodyText, [this.upstream.apiKey, this.bridgeToken]))
+          .subarray(0, 300).toString();
+        const deterministicBudgetRejection = httpStatus === 429 && budgetRejected(errBodyText, preview);
+        const category = deterministicBudgetRejection ? "upstream_budget_exceeded" : classifyUpstreamStatus(httpStatus);
+        const sanitizedMsg = "Upstream returned HTTP " + httpStatus + (preview ? ": " + preview : "");
         this.lastUpstreamFailure = {
           requestIndex,
           timestamp: new Date().toISOString(),
           status: upstreamRes.status,
-          category,
+          category, deterministicBudgetRejection,
           message: sanitizedMsg,
         };
+        if (deterministicBudgetRejection) this.deterministicBudgetFailure ??= this.lastUpstreamFailure;
         this.emitAudit("upstream_http_error", {
           requestIndex,
           status: upstreamRes.status,
-          category,
+          category, deterministicBudgetRejection,
           message: sanitizedMsg,
         });
         if (!res.writableEnded && !res.destroyed) {
           res.writeHead(upstreamRes.status, forwardHeaders);
           res.end(errBodyText);
         }
+        if (deterministicBudgetRejection) {
+          this.budgetHandler?.(this.lastUpstreamFailure);
+          this.options.onDeterministicBudgetRejection?.(this.lastUpstreamFailure);
+        }
       }
     } catch (err) {
+      if (httpStatus === undefined && !ac.signal.aborted && confirmedPreConnect(err)) noCharge = true;
       // Detach client-abort listeners before destroying res so an upstream-originated
       // break does not misclassify as a client-initiated abort.
       req.off("aborted", onReqAborted);
@@ -614,9 +769,20 @@ export class CliRestrictedGateway {
       res.off("close", onResClose);
       this.inFlightControllers.delete(ac);
       const end = Date.now();
-      this.options.settleRequest?.({ requestId, requestSeq, settledAt: new Date(end).toISOString(),
-        durationMs: Math.max(1, end - start), httpStatus });
-      this.emitAudit("request_settled", { requestIndex });
+      try {
+        const { cacheHitTokens, cacheMissTokens, outputTokens } = usage;
+        const paid = noCharge ? 0 : settled ? actualNano(usage, this.rates) : reserve;
+        this.localCostNano += paid - reserve;
+        const budgetOutcome = noCharge ? "zero_charge" : settled ? "settled" : "pending_conservative";
+        this.options.settleRequest?.({ requestId, requestSeq, settledAt: new Date(end).toISOString(),
+          durationMs: Math.max(1, end - start), httpStatus, budgetOutcome,
+          ...(settled && { cacheHitTokens, cacheMissTokens, outputTokens }),
+          ...((settled || noCharge) && { actualCostUsd: nanoToUsd(paid) }) });
+        this.emitAudit("request_settled", { requestIndex, budgetOutcome });
+      } finally {
+        this.inFlightSettlements.delete(settlement);
+        release();
+      }
     }
   }
 }

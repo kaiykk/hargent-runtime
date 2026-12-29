@@ -10,6 +10,8 @@ import { capturePreImage } from "./pre-image.js";
 type Tool = ToolDefinition<any, any, any>;
 type Result = Awaited<ReturnType<Tool["execute"]>>;
 
+export const isWriteTool = (name: string) => ["edit", "write", "authorized_edit", "authorized_write"].includes(name);
+
 /** Whitelist diagnostic fields. Never persist an arbitrary error object, stack or tool payload here. */
 export function actionDiagnostics(result: Result, isError: boolean, secrets: readonly string[]): ActionDiagnostics {
   const { exitCode, timedOut, aborted, isolatedCopy, containerStopConfirmed, errorCode, errorMessage,
@@ -49,6 +51,8 @@ export class DurableActions {
   private repairedSession = false;
   private replay?: ReplayStep;
   private pendingReplay?: { step: ReplayStep; toolCallId: string; offset: number };
+  confirmBash?: (result: Result) => boolean;
+  onDenial?: (proof: { writeOutcome: "denied_pre_write"; preWorkspaceDigest: string; postWorkspaceDigest: string }) => void;
   onUnconfirmed?: () => void;
   readonly writer: AuthorizedWriter;
   private beginWrite?: (paths: string[], grantId: string) => void;
@@ -58,6 +62,15 @@ export class DurableActions {
       if (!this.beginWrite) throw new Error("No durable write in progress.");
       this.beginWrite(paths, grantId);
     });
+  }
+
+  /** Record the rejection even if Pi rejects malformed write arguments before its execution hook. */
+  denyFinalizationWrite() {
+    const { workspacePath, workspaceBaseCommit } = this.task;
+    const preWorkspaceDigest = computeWorkspaceDigest(workspacePath, workspaceBaseCommit);
+    const postWorkspaceDigest = computeWorkspaceDigest(workspacePath, workspaceBaseCommit);
+    if (preWorkspaceDigest === postWorkspaceDigest)
+      this.onDenial?.({ writeOutcome: "denied_pre_write", preWorkspaceDigest, postWorkspaceDigest });
   }
 
   wrap(tool: Tool, secrets: readonly string[]): Tool {
@@ -75,6 +88,15 @@ export class DurableActions {
     const state = this.store.project(taskId);
     if (state.awaitingRecoveryDecision || state.task.status === "aborted" || args[2]?.aborted || this.store.cancellation(taskId))
       throw new Error("Action blocked pending cancellation or recovery.");
+    const priorDecision = state.lastDecision;
+    if (tool.name === "bash" && state.task.dynamicDecision && state.task.policy === "adaptive" &&
+        priorDecision?.policy === "adaptive" && priorDecision.stateVector.weightsVersion === "v2" &&
+        (priorDecision.chosenAction === "TARGETED_LOCATE_OR_PATCH" || priorDecision.stateVector.allocatableBudgetUsd === 0 ||
+          (!priorDecision.stateVector.hasCodeEdits && priorDecision.route === "R5" && priorDecision.stateVector.allocatableRequests === 0 &&
+           !priorDecision.legalActions.includes("EXPLORE_TARGETED")))) {
+      return { isError: true, details: { errorCode: "ADMISSION_NARROWED", exitCode: 126 }, content: [{ type: "text",
+        text: "ADMISSION_NARROWED: bash is blocked for this turn under narrowed admission; use read/read_spool_slice or an authorized edit, or stop for handoff" }] };
+    }
     const digest = () => computeWorkspaceDigest(workspacePath, workspaceBaseCommit);
     const turnNumber = state.task.turns.length + 1;
     const { specVersion } = state;
@@ -111,7 +133,7 @@ export class DurableActions {
       return { content: [{ type: "text", text: "Accepted command was not repeated. A new turn is required." }],
         isError: true, details: { replayed: true, exitCode: null, workspace_digest: computeCodeTreeDigest(workspacePath) } };
     }
-    if (tool.name === "read") return tool.execute(...args);
+    if (tool.name === "read" || tool.name === "read_spool_slice") return tool.execute(...args);
     const seq = state.lastActionSeq + 1;
     let key = "";
     let started = false;
@@ -142,7 +164,14 @@ export class DurableActions {
     let result: Result;
     try { result = await tool.execute(...args); }
     catch (err) {
-      if (!started) throw err;
+      if (!started) {
+        if (err instanceof Error && "writeOutcome" in err && err.writeOutcome === "denied_pre_write" &&
+            "preWorkspaceDigest" in err && typeof err.preWorkspaceDigest === "string" &&
+            "postWorkspaceDigest" in err && err.postWorkspaceDigest === err.preWorkspaceDigest)
+          this.onDenial?.({ writeOutcome: "denied_pre_write", preWorkspaceDigest: err.preWorkspaceDigest,
+            postWorkspaceDigest: err.postWorkspaceDigest });
+        throw err;
+      }
       const text = truncateSanitized(err instanceof Error ? err.message : String(err), 600, secrets);
       suspend({ content: [{ type: "text", text }], details: {} }, "ACTION_THREW");
       throw err; // Preserve the writer's rejection and rollback contract.
@@ -176,6 +205,7 @@ export class DurableActions {
     const piCheckpointOffset = fs.statSync(piSessionFile, { throwIfNoEntry: false })?.size ?? 0;
     this.store.append(taskId, { type: "ACTION_COMMITTED", actionSeq: seq, actionKey: key,
       postWorkspaceDigest, resultRef, piCheckpointOffset,
+      ...(tool.name === "bash" && this.confirmBash && { preservesVerification: this.confirmBash(result) }),
       ...(result.isError && { diagnostics: actionDiagnostics(result, true, secrets) }) });
     this.writer.didCommit();
     return { ...result, details: { ...result.details, resultRef } };
@@ -204,10 +234,11 @@ export class DurableActions {
 
   // Called after Pi has drained its events and disposed the session. A repaired
   // step keeps its recovery marker until a subsequent ordinary turn completes.
-  syncTurn(): number | undefined {
+  syncTurn(paused = false): number | undefined {
     if (this.repairedSession) return undefined;
     const { taskId, piSessionFile } = this.task;
     this.store.assertWriter(taskId);
+    if (paused && !fs.lstatSync(piSessionFile, { throwIfNoEntry: false })) return;
     const fd = fs.openSync(piSessionFile, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
     try {
       const st = fs.fstatSync(fd);
@@ -215,9 +246,30 @@ export class DurableActions {
       fs.fsyncSync(fd);
       const bytes = fs.readFileSync(fd);
       let assistant = false;
+      const pending = new Map<string, string>();
       for (const e of piRecords(bytes)) {
-        if (e.type === "message" && e.message.role === "assistant") assistant = true;
+        if (!e.type || typeof e.type !== "string") throw new Error("Invalid Pi session entry.");
+        if (e.type !== "message") continue;
+        const msg = e.message;
+        if (!msg || typeof msg.role !== "string") throw new Error("Invalid Pi message.");
+        if (paused && pending.size && msg.role !== "toolResult") throw new Error("Missing Pi tool result.");
+        if (paused && msg.role === "user") assistant = false;
+        if (msg.role === "assistant") {
+          assistant = true;
+          if (!paused) continue;
+          if (!Array.isArray(msg.content)) throw new Error("Invalid Pi assistant record.");
+          for (const block of msg.content) {
+            if (block.type !== "toolCall") continue;
+            if (!block.id || !block.name || pending.has(block.id)) throw new Error("Invalid Pi tool call.");
+            pending.set(block.id, block.name);
+          }
+        } else if (paused && msg.role === "toolResult") {
+          if (!pending.has(msg.toolCallId) || pending.get(msg.toolCallId) !== msg.toolName)
+            throw new Error("Unmatched Pi tool result.");
+          pending.delete(msg.toolCallId);
+        }
       }
+      if (paused && bytes.length === st.size && (!assistant || pending.size)) return;
       if (!assistant || bytes.length !== st.size) throw new Error("Missing or incomplete Pi session at turn end.");
       syncDirectory(path.dirname(piSessionFile));
       return bytes.length;

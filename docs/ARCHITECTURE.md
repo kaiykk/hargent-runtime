@@ -1,6 +1,6 @@
 # Hargent Runtime Architecture
 
-`hargent-runtime` is a three-layer modular Coding Agent Harness: a non-bypassable **Execution Constitution** at the base (Layer 1), a **Budget-Aware Test-Time Decision Engine** in the middle (Layer 2), and **Eval-Gated Harness Extension Slots** on top (Layer 3), physically decoupled from the independent evaluation plane ([`agent-verdict`](https://github.com/kaiykk/agent-verdict)).
+The CLI owns the working copy, runs verification and records every durable edit. The core decides which actions the host may take next. [agent-verdict](https://github.com/kaiykk/agent-verdict) grades the resulting patch independently.
 
 ![hargent-runtime Modular Coding Agent Harness Architecture](assets/architecture.svg)
 
@@ -59,32 +59,34 @@ Model-authored tests are tagged `supplementary_agent_test` and cannot substitute
 
 ---
 
-## 3. Layer 2 · Budget-Aware Test-Time Decision Engine (`Active`)
+## 3. Decisions and inference budgets (v0.3–v0.3.3)
 
-- **Source**: `packages/core/src/decision-engine.ts`, `packages/core/src/policy-weights.v1.json`, `packages/cli/src/turn-decisions.ts`, `packages/cli/src/restricted-gateway.ts`
-- **Verification**: `test/pr4-decision-engine-budget.test.ts`, `test/pr5-checkpoint-primitive.test.ts`
+Start with `HARGENT_CP_DYNAMIC_DECISION=1` and `--policy adaptive` to persist the dynamic policy on the task. The [decision engine](../packages/core/src/decision-engine.ts) records `weightsVersion` so a replay can distinguish [v2](../packages/core/src/policy-weights.v2.json) from the earlier scoring path. Both policies use the same release gate.
 
-At every tool-completion / turn boundary, `TestTimeDecisionEngine.decide(state)` logs a sanitized `{decisionSeq, stateVector, legalActions, scores, chosenAction, actualExecutedAction}` record (zero raw prompts, host paths, or secrets).
+### Exploration before the first edit
 
-### Routing (R1–R5) → Budget-Conditioned Utility Scoring
-1. **R1 (Constitution Fence)**: Unclosed crash intent or missing authorization → suspend / escalate.
-2. **R2 (Required Verification First)**: Code edited and `unrunRequiredTargets > 0` → `RUN_REQUIRED_VERIFY` using reserved verification budget.
-3. **R3 (Failure Triage)**: `failedRequiredTargets > 0` or compromised evidence → score `{BOUNDED_REPAIR, EXPLORE_TARGETED, ESCALATE_HUMAN}` (strips `BOUNDED_REPAIR` once `sameFailureStreak >= 2` or budget is exhausted).
-4. **R4 (Optional Verification vs. Handover)**: All required targets green → if `untestedModifiedModules > 0` or `runnableOptionalChecks > 0`, score `{EXPAND_VERIFY, FINISH_OR_HANDOFF}` against budget pressure:
-   $$\text{pressure}(a) = \frac{\text{estRequests}(a)}{\max(1, B_{\text{alloc}})} + 0.5 \cdot \frac{\text{estWallSec}(a)}{\max(1, W_{\text{alloc}})}$$
-   Ample remaining budget or high untested-module risk selects `EXPAND_VERIFY`; tightening budget deterministically switches to `FINISH_OR_HANDOFF` → `evaluateReleaseGate()`.
-5. **R5 (Pre-Edit Exploration vs. Implementation)**: Protected for `minExploreSteps = 2` before no-gain escalation applies; scores `{EXPLORE_TARGETED, PATCH_IMPLEMENT, ESCALATE_HUMAN}`.
+[Working-set progress](../packages/core/src/working-set-progress.ts) tracks newly read ranges, tree changes, verification outcomes and verified hypotheses. Any of these can count as strong progress. A distinct, complete, nonempty shell result counts as weak progress. Replays and repeated output give zero gain. Opaque or legacy observations can remain unknown.
 
-### Pre-Send Durable Budget Conservation & Checkpoint Primitive
-- Before sending any upstream HTTP inference request (including retries), `restricted-gateway.ts` persists and `fsync`s `REQUEST_RESERVED(requestSeq)` to the WAL and deducts budget upfront. Zero remaining budget rejects startup with `0` upstream requests; unsettled requests after a crash conservatively remain deducted.
-- `hargent checkpoint export/restore` snapshots the controlled workspace, WAL cursor, Pi session checkpoint offset, active grants, and remaining local budget so [`agent-verdict`](https://github.com/kaiykk/agent-verdict) can run reproducible paired policy evaluations over read-only contracts.
+When progress stalls or the exploration allowance runs out, the host can narrow the next turn to locating or editing the relevant code. It rejects exploratory shell calls before logging an `ACTION_INTENT` (`ADMISSION_NARROWED`, exit 126). Sustained lack of progress can lead to `ESCALATE_HUMAN`.
 
----
+### One tool result, two readers
 
-## 4. Layer 3 · Modular Harness Extension Slots (`Planned`)
+[ToolOutputGate](../packages/cli/src/tool-output-gate.ts) parses raw test output before truncation. An incomplete stream cannot prove a pass. The model receives at most `24,576 B` of UTF-8 per batch. An eligible repeat on the same tree becomes a `DUPLICATE_OF` reference. For a long response, `SP_REF` points to a task-local spool. Each `read_spool_slice` returns at most `8,192 B` and grants no write access.
 
-Designed as clean, eval-gated extension boundaries above Layer 1 and Layer 2:
-- **Context Engineering Slot**: Turn-level context packaging, explicit token budgeting, and compaction strategies sitting directly upstream of the turn driver (repo convention pointer discovery is already implemented without auto-loading untrusted rule bodies).
-- **Eval-Gated Memory Slot**: Cross-turn/cross-task retrieval interface gated by `agent-verdict` paired `$/pass^k` evaluations so memory is only enabled when it beats a no-memory baseline net of harness tax.
-- **Governed MCP Adapter Slot**: Wraps external MCP tools under Layer 1's authorization, read-only vs. disposable execution boundary, and WAL audit log.
-- **Observability Viewer Slot**: Lightweight timeline and cost/decision breakdown UI consuming the existing sanitized WAL & decision records.
+### After required checks pass
+
+[Sibling selection](../packages/cli/src/host-sibling-verify.ts) considers trusted optional targets and authorized public test roots. It excludes required commands and requires a compatible runner for Python, TypeScript or Go. A different command can still cover some of the same code. The host runs `HOST_SUPPLEMENTARY_VERIFY` when eligible. A veto can send the task back for repair. A pass neither replaces nor refreshes required evidence.
+
+The [post-check classifier](../packages/cli/src/post-check-command.ts) distinguishes inspection from commands that may change state. For a rejected edit, the host pairs the tool events with the WAL and checks both the absence of a write intent and an unchanged code tree. A qualifying `READ_REQUIRED` or `WRITE_DENIED` after green can arm one `FINALIZE_ONLY` request bound to the current task version and tree. The gateway uses `tool_choice="none"`. It consumes the allowance in the same WAL record as `REQUEST_RESERVED` via `consumeFinalization`. A preflight refusal leaves the allowance intact. On `COMPLETE_DELIVER`, both ordinary and tool-free prompts ask for the delivery statement first.
+
+### Request accounting
+
+[Budget preflight](../packages/core/src/budget-preflight.ts) clamps the output limit and calculates reservations in `1e-8` USD units. At the standard rates the upper bound is `30 × (max(sentBytes, forwardedBytes) + 512) + 120 × outputLimit`. Unsettled reservations survive turn boundaries. The gateway can pause locally with `paused_budget_limit` (exit 3) before dispatch. A deterministic budget `429` stops retries, including automatic compaction retries.
+
+### What the measurements cover
+
+In 55 historical runs (603 settled requests, two pending), cached input used 89.69% of tokens and 7.54% of spend. Output used 3.89% of tokens and 65.47% of spend. A separate series ran 30 exploratory trials across Python, TypeScript and Go. The final 12 trials yielded three complete pairs and four invalid trials. Adaptive vs fixed delivered 2/3 vs 0/3 on complete pairs, with 46 vs 66 tool steps. Across all six planned pairs the delivery difference was bounded by `[0, 4]/6`. The lower bound includes zero, so the decision remains `HOLD_FORMAL_PROMOTE`. These aggregates predate the latest prompt change.
+
+## 4. Planned extensions
+
+Memory retrieval, additional tool adapters and a trace viewer remain separate proposals. The next evaluation needs more complete pairs and better coverage of failures missed by public checks.

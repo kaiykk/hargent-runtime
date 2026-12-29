@@ -11,7 +11,7 @@ import { TurnDecisions } from "../packages/cli/src/turn-decisions.js";
 import { computeWorkspaceDigest } from "../packages/cli/src/workspace-manager.js";
 
 const stop = "All required host checks passed on the current workspace. Stop calling tools unless further code edits are needed, and ";
-const deliver = stop + "reply with a concise final summary stating what was changed and that the fix is complete and ready for review.";
+const deliver = 'All required host checks passed on the current workspace. Stop calling tools unless further code edits are needed. Begin your reply with "The fix is complete and ready for review." Then concisely summarize what changed and which checks passed.';
 const signoff = stop + "present the changes for human sign-off.";
 const prefix = "Required check unit: passed.\n";
 

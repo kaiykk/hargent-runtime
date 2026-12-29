@@ -8,7 +8,7 @@ import type {
   BashOperations,
 } from "@earendil-works/pi-coding-agent";
 import {
-  analyzeVerificationOutput,
+  analyzeVerificationOutput, redactSecrets,
   isSensitiveRelativePath,
   truncateSanitized,
   type VerificationInterruptSignal,
@@ -396,21 +396,37 @@ export function verifyDockerEnvironment(image: string): void {
 
 export function quiesceContainer(id: string, run = runDockerSync): void {
   if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(id)) throw new Error("Invalid container identifier.");
-  run(["kill", id]);
-  const inspect = run(["inspect", "--format", "{{.State.Running}}", id]);
   const absent = (res: ReturnType<typeof runDockerSync>) =>
     !res.error && res.status !== 0 && /No such (object|container):/i.test(res.stderr);
-  if (!absent(inspect) && (inspect.error || inspect.status !== 0 || inspect.stdout.trim() !== "false"))
-    throw new Error(`Cannot prove container ${id} stopped. Refusing takeover.`);
-  const removed = run(["rm", "-f", id]);
+  const deadline = Date.now() + 45_000;
+  const refusal = `Cannot prove container ${id} stopped. Refusing takeover.`;
+  let stopped = false;
+  const budget = (cap = 45_000) => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error(stopped ? "Cannot remove stopped container before deadline." : refusal);
+    return Math.min(cap, remaining);
+  };
+  const sleep = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, budget(ms));
+  const inspect = (cap?: number) => run(["inspect", "--format", "{{.State.Running}}", id], budget(cap));
+  run(["kill", id], budget());
+  for (let attempt = 1; ; attempt++) {
+    const probe = inspect();
+    const running = !probe.error && probe.status === 0 && probe.stdout.trim();
+    if (absent(probe) || running === "false") break;
+    if (attempt === 6) throw new Error(refusal);
+    if (attempt === 2 && running === "true") run(["kill", id], budget());
+    sleep(20 * attempt);
+  }
+  stopped = true;
+  const removed = run(["rm", "-f", id], budget());
   if (absent(removed) || (removed.status === 0 && !removed.error)) return;
   // Auto-removal can already own the delete. Neither "stopped" nor a
   // conflicting delete is proof of removal. Require observed absence.
   for (let n = 0; n < 6; n++) {
-    const probe = run(["inspect", "--format", "{{.State.Running}}", id], 2000);
+    const probe = inspect(10_000);
     if (absent(probe)) return;
     if (probe.error || probe.status !== 0 || probe.stdout.trim() !== "false") break;
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20 * (n + 1));
+    if (n < 5) sleep(20 * (n + 1));
   }
   throw new Error(formatDockerSpawnError("remove stopped container", removed));
 }
@@ -513,7 +529,7 @@ function launchContainer(options: StartSandboxOptions, access: "ro" | "rw", moun
     `--cpus=${cpus}`,
     "-v",
     `${path.resolve(options.workspacePath)}:${containerWorkdir}:${access}`,
-    ...(access === "rw" ? mounts.flatMap(readonlyBindArgs) : []),
+    ...mounts.flatMap(readonlyBindArgs),
     "-w",
     containerWorkdir,
     options.image,
@@ -1010,7 +1026,7 @@ export interface BashReceipt {
 
 // Pi exposes only exit_code and may throw after exec resolves. Keep the host receipt
 // scoped to that exact execute call, independent of model-supplied call IDs or output.
-export interface BashInvocation { receipt?: BashReceipt; extraSecrets: readonly string[] }
+export interface BashInvocation { passthrough?: boolean; chunks?: Buffer[]; receipt?: BashReceipt; extraSecrets: readonly string[] }
 export const bashInvocation = new AsyncLocalStorage<BashInvocation>();
 
 export function createIsolatedBashOperations(source: StartSandboxOptions): BashOperations {
@@ -1020,13 +1036,18 @@ export function createIsolatedBashOperations(source: StartSandboxOptions): BashO
         exitCode: null, timedOut: false, aborted: !!options.signal?.aborted };
       const invocation = bashInvocation.getStore();
       if (invocation) invocation.receipt = receipt;
+      // Capture both streams in arrival order, before Pi can truncate or spill raw data.
+      const onData = (data: Buffer) => {
+        if (invocation?.chunks) invocation.chunks.push(data);
+        if (!invocation?.chunks || invocation.passthrough) options.onData(data);
+      };
       const begin = performance.now();
       const blocked = detectBlockedSandboxCommand(command);
       if (blocked) {
         receipt.containerStopConfirmed = true; // Refused before creating any container.
         receipt.snapshotCleaned = true;
         receipt.exitCode = 126;
-        options.onData(Buffer.from(
+        onData(Buffer.from(
           `[HARGENT_SANDBOX_GUARD:${blocked.code}] Blocked command token ("${blocked.match}"). External network access and secret/host resources are disabled in this offline sandbox.\n`,
         ));
         return { exitCode: 126 };
@@ -1053,7 +1074,7 @@ export function createIsolatedBashOperations(source: StartSandboxOptions): BashO
           'cd -- "$1" || exit 1; shift; set -o pipefail; ' + command;
         const { exitCode, timedOut, aborted } = await execInContainer(copy.containerId, ["bash", "-c", wrapped, "bash", targetCwd], {
           timeoutMs: options.timeout && options.timeout * 1000,
-          signal: options.signal, onData: options.onData,
+          signal: options.signal, onData,
         });
         Object.assign(receipt, { exitCode, timedOut, aborted });
         executed = performance.now();
@@ -1091,6 +1112,8 @@ export interface VerificationStartInfo {
 }
 
 export interface RunVerificationOptions extends SnapshotOptions {
+  supplementary?: boolean;
+  dynamic?: boolean;
   snapshotRoot: string;
   containers?: ContainerEvents;
   beforeCommand?: () => void;
@@ -1238,7 +1261,7 @@ export async function runVerificationInSandbox(
       memoryMb: options.memoryMb,
       cpus: options.cpus,
       wallTimeoutSec: timeoutSec,
-    }, "rw", cpRes.mounts);
+    }, options.supplementary ? "ro" : "rw", cpRes.mounts);
 
     if (stopped()) {
       return buildInterruptedRecord();
@@ -1264,6 +1287,11 @@ export async function runVerificationInSandbox(
       },
     });
     const combined = `${res.stdout.toString("utf8")}\n${res.stderr.toString("utf8")}`.trim();
+    // Stop all writers before measuring the final snapshot. The finally barrier
+    // still handles failures and must succeed before this receipt can escape.
+    if (options.supplementary) {
+      sandbox.stop(); // Idempotent. Retain the handle for the final cleanup check.
+    }
     if (res.aborted || options.signal?.aborted) {
       return buildInterruptedRecord(combined);
     }
@@ -1281,6 +1309,14 @@ export async function runVerificationInSandbox(
       command: options.command,
       workspaceDigest: actualSnapshotDigest,
       codeTreeDigest,
+      ...(options.dynamic && {
+        streamComplete: !res.timedOut && !res.aborted && res.exitCode !== null,
+        rawOutputBytes: res.stdout.length + res.stderr.length,
+        rawOutputDigest: crypto.createHash("sha256").update(redactSecrets(combined, options.extraSecrets)).digest("hex"),
+        assertionErrorDetected: /\b(?:AssertionError|AssertionFailedError|ERR_ASSERTION)\b/.test(combined),
+        postCodeTreeDigest: options.supplementary ? computeCodeTreeDigest(snapshotDir) : undefined,
+        containerStopConfirmed: true, snapshotCleaned: true,
+      }),
       requirementsDigest: options.requirementsDigest,
       verificationKind: analysis.verificationKind,
       exitCode: res.exitCode,
@@ -1295,6 +1331,7 @@ export async function runVerificationInSandbox(
     };
   } finally {
     sandbox?.stop();
-    cleanup();
+    // A failed launch can retain a mount. Preserve its primary stop error.
+    if (!cleanup() && sandbox) throw new Error("Verification cleanup was not confirmed.");
   }
 }

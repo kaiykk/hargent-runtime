@@ -1,3 +1,4 @@
+import { ToolIngress, rawVerdict } from "./tool-output-gate.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -8,12 +9,12 @@ import {
   SettingsManager,
   createAgentSession,
   createBashToolDefinition,
+  type AgentSession,
   type AgentSessionEvent,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import {
   DeliveryControlPlane,
-  EvidenceValidityTracker,
   buildStableSystemPrompt,
   isControlPlaneEnvEnabled,
   observeToolAction,
@@ -23,7 +24,7 @@ import {
   type TurnErrorCategory,
   type TurnStopReason,
 } from "../../core/src/index.js";
-import { actionDiagnostics, type DurableActions } from "./durable-actions.js";
+import { actionDiagnostics, isWriteTool, type DurableActions } from "./durable-actions.js";
 import { bashInvocation, type BashInvocation, type RunningSandbox } from "./docker-sandbox.js";
 import type { CliRestrictedGateway } from "./restricted-gateway.js";
 import { computeCodeTreeDigest } from "./workspace-manager.js";
@@ -100,7 +101,11 @@ export function resolveAgentTurnOutcome(
   let errorCategory: TurnErrorCategory | undefined;
   let errorMessage: string | undefined;
 
-  if (input.newViolations > 0) {
+  if (input.upstreamFailure?.category === "upstream_budget_exceeded") {
+    stopReason = "error";
+    errorCategory = input.upstreamFailure.category;
+    errorMessage = truncateSanitized(input.upstreamFailure.message, 600, extraSecrets);
+  } else if (input.newViolations > 0) {
     stopReason = "protocol_violation";
     errorCategory = "protocol_violation";
     errorMessage = truncateSanitized(
@@ -110,7 +115,10 @@ export function resolveAgentTurnOutcome(
     );
   } else if (input.localStopReason !== null) {
     stopReason = input.localStopReason;
-    if (input.localStopReason === "paused_request_limit") {
+    if (input.localStopReason === "paused_budget_limit") {
+      errorCategory = "local_budget_limit";
+      errorMessage = "Paused before exceeding the local cost ceiling.";
+    } else if (input.localStopReason === "paused_request_limit") {
       errorCategory = "local_request_limit";
       errorMessage = `Paused after reaching local request cap (${input.gatewayRequestCount} requests).`;
     }
@@ -197,12 +205,12 @@ function toolExitCode(result: ToolResult): number | undefined {
 }
 
 /** Keep tracing outside optional control-plane hooks. Pi discards details on uncaught errors. */
-export function withBashTrace(tool: CliTool, workspacePath?: string, secrets: readonly string[] = []): CliTool {
+export function withBashTrace(tool: CliTool, workspacePath?: string, secrets: readonly string[] = [], capture?: (raw: Buffer) => void): CliTool {
   if (tool.name !== "bash") return tool;
   return {
     ...tool,
     async execute(...args) {
-      const invocation: BashInvocation = { extraSecrets: secrets };
+      const invocation: BashInvocation = { extraSecrets: secrets, chunks: [], passthrough: !capture };
       let result: ToolResult;
       let thrown: ReturnType<typeof extractThrownToolErrorInfo> | undefined;
       try {
@@ -213,6 +221,11 @@ export function withBashTrace(tool: CliTool, workspacePath?: string, secrets: re
       }
       if (result.details?.governorHardStop) return result;
       const receipt = invocation.receipt;
+      if (receipt && capture && invocation.chunks) {
+        const raw = Buffer.concat(invocation.chunks);
+        capture(raw);
+        result.content = [{ type: "text", text: redactSecrets(raw.toString(), secrets) }];
+      }
       const digest = workspacePath ? { workspace_digest: computeCodeTreeDigest(workspacePath) } : {};
       // A teardown exception is independent of the command's actual exit status, even zero.
       if (receipt?.cleanupError) return { ...result, isError: true,
@@ -228,6 +241,14 @@ export function withBashTrace(tool: CliTool, workspacePath?: string, secrets: re
       const exitCode = aborted ? 130 : timedOut ? 124 : inferred ? 1 : reported ?? 0;
       const isError = !!result.isError || exitCode !== 0;
       const details = { ...result.details, ...receipt, exitCode, ...digest };
+      if (!capture && receipt && invocation.chunks && !aborted) {
+        const command = (args[1] as { command: string }).command;
+        if (observeToolAction("bash", command).categories.length) {
+          const check = rawVerdict(command, Buffer.concat(invocation.chunks), exitCode,
+            receipt.containerStopConfirmed && receipt.snapshotCleaned && !inferred && !timedOut, timedOut, secrets);
+          details.verificationPassed = check.passed;
+        }
+      }
       if (!isError) return { ...result, details };
       const errorCode = aborted ? "BASH_ABORTED" : timedOut ? "BASH_TIMEOUT" :
         receipt && !receipt.containerStopConfirmed ? "BASH_UNCONFIRMED" : thrown ? "BASH_EXEC_ERROR" : "BASH_NONZERO";
@@ -308,10 +329,34 @@ export function wrapToolsWithControlPlane(
           }
         }
         if (!patched && post.appendNotice) updatedContent.push({ type: "text", text: post.appendNotice });
-        return { ...rawResult, content: updatedContent };
+        return { ...rawResult, content: updatedContent, details: { ...rawResult.details, governorNotice: post.appendNotice } };
       },
     };
   });
+}
+
+// Pi snapshots hooks when prompt() starts. Preserve its callback (including
+// in-place edits and replacement payloads) without touching the transcript prefix.
+export function installFinalizationHook(agent: Pick<AgentSession["agent"], "onPayload">, prepare: () => boolean | string) {
+  const prior = agent.onPayload;
+  agent.onPayload = async (payload, model) => {
+    const replacement = await prior?.call(agent, payload, model);
+    const binding = prepare();
+    if (!binding) return replacement;
+    const request = replacement === undefined ? payload : replacement;
+    if (model.api !== "openai-completions" || !request || typeof request !== "object" || Array.isArray(request))
+      throw new Error("Unsupported finalization payload.");
+    return { ...request, tool_choice: "none", ...(typeof binding === "string" && { request_attempt_id: binding }) };
+  };
+}
+
+/** A post-header disconnect is internally classified as 502 but Pi received
+ * HTTP 200. Keep legacy stream recovery unless v0.3 is governing this task. */
+export function suppressRetry(failure?: { status?: number; message: string; category?: string; deterministicBudgetRejection?: boolean } | null, dynamic = false) {
+  if (failure?.status === 429 && (failure.category === "upstream_budget_exceeded" || failure.deterministicBudgetRejection))
+    return true;
+  return (failure?.status === 502 && (dynamic || failure.category !== "upstream_stream_error")) ||
+    /PENDING_RECONCILIATION|UPSTREAM_ERROR/i.test(failure?.message ?? "");
 }
 
 /**
@@ -359,6 +404,8 @@ export async function runPiAgentTurn(options: RunAgentTurnOptions): Promise<RunA
       );
     }
 
+    gateway.setRates({ cacheHitUsd: baseModel.cost.cacheRead, cacheMissUsd: baseModel.cost.input,
+      outputUsd: baseModel.cost.output });
     const gatewayModel = {
       ...baseModel,
       baseUrl: gateway.getOpenAIBaseUrl(),
@@ -374,12 +421,18 @@ export async function runPiAgentTurn(options: RunAgentTurnOptions): Promise<RunA
         baseDelayMs: 200,
         maxAgentDelayMs: 800,
         provider: {
-          maxRetries: 1,
+          maxRetries: 0,
           maxRetryDelayMs: 400,
         },
       },
     });
 
+    // The provider layer cannot inspect ledger state. Retry only at Pi's
+    // session layer where the gateway has already recorded the response.
+    const retry = settingsManager.getRetrySettings.bind(settingsManager);
+    let finalizing = false;
+    settingsManager.getRetrySettings = () => finalizing || suppressRetry(gateway.getLastUpstreamFailure(), options.decisions.dynamic)
+      ? { ...retry(), enabled: false, maxRetries: 0 } : retry();
     const resourceLoader = new DefaultResourceLoader({
       cwd: tmpAgentDir,
       agentDir: tmpAgentDir,
@@ -401,7 +454,7 @@ export async function runPiAgentTurn(options: RunAgentTurnOptions): Promise<RunA
     );
 
     options.actions.alignSession(sessionManager);
-    const cpRequestedEnabled = (options.enableExplorationGovernor ?? true) && isControlPlaneEnvEnabled();
+    const cpRequestedEnabled = (options.enableExplorationGovernor ?? false) && isControlPlaneEnvEnabled();
     const currentTurnPrompt = options.currentTurnPromptText ?? promptText;
     // P0-2: Never read host workspace policy files when Control Plane is OFF
     const policySources = cpRequestedEnabled
@@ -425,14 +478,17 @@ export async function runPiAgentTurn(options: RunAgentTurnOptions): Promise<RunA
     });
 
     // Mandatory host capabilities and WAL are installed before any optional policy.
+    const ingress = options.decisions.policy === "adaptive" && options.decisions.dynamic
+      ? new ToolIngress(options.decisions.store, options.decisions.taskId, options.actions, extraSecrets) : undefined;
     const rawTools: CliTool[] = [
+      ...(ingress ? [ingress.gate.tool()] : []),
       ...options.actions.writer.tools(),
       createBashToolDefinition(sandbox.containerWorkdir, {
         operations: sandbox.bash,
         exposeSessionEnvironment: false,
       }),
     ];
-    const durable = rawTools.map(tool => withBashTrace(tool, options.workspacePath, extraSecrets))
+    const durable = rawTools.map(tool => withBashTrace(tool, options.workspacePath, extraSecrets, ingress?.capture))
       .map(tool => options.actions.wrap(tool, extraSecrets));
     const customTools = wrapToolsWithControlPlane(durable, controlPlane);
 
@@ -449,6 +505,7 @@ export async function runPiAgentTurn(options: RunAgentTurnOptions): Promise<RunA
       settingsManager,
     });
 
+    if (ingress) session.agent.toolExecution = "sequential";
     const requestPause = (reason: TurnStopReason) => {
       if (localStopReason === null) {
         localStopReason = reason;
@@ -462,10 +519,48 @@ export async function runPiAgentTurn(options: RunAgentTurnOptions): Promise<RunA
     options.actions.onUnconfirmed = () => requestPause("paused_signal");
 
     gateway.setLocalCapHandler(requestPause);
+    gateway.setBudgetHandler(() => { void session.abort(); });
+    let batchDeltaBytes = 0;
     const decisions = new TurnDecisions(options.decisions);
+    const resumed = decisions.pendingFinalization();
+    let finalizePending = !!resumed;
+    let finalizeBlocked = false;
+    if (ingress) {
+      installFinalizationHook(session.agent, () => {
+        if (finalizing) throw new Error("Finalization request already consumed.");
+        if (!finalizePending) return false;
+        const pending = decisions.pendingFinalization();
+        if (!pending) throw new Error("Finalization is no longer authorized.");
+        finalizePending = false;
+        finalizing = true;
+        return gateway.registerFinalization({ specVersion: pending.specVersion, workspaceTreeSha: pending.workspaceTreeSha });
+      });
+      const before = session.agent.beforeToolCall;
+      session.agent.beforeToolCall = async (context, signal) => {
+        if (!finalizing) return before?.(context, signal);
+        finalizeBlocked = true;
+        return { block: true, reason: isWriteTool(context.toolCall.name)
+          ? "WRITE_DENIED: FINALIZE_ONLY" : "FINALIZE_ONLY: tool execution blocked." };
+      };
+    }
     const finish = session.agent.finishTurn;
     session.agent.finishTurn = async (turn, signal) => {
+      if (gateway.getDeterministicBudgetFailure() || localStopReason === "paused_budget_limit")
+        return { action: "end" };
+      // Also catch unknown tools and malformed arguments rejected before Pi's hook.
+      if (finalizing && (finalizeBlocked || turn.message.content.some(c => c.type === "toolCall"))) {
+        finalizeBlocked = true;
+        finalAssistantText = "";
+        localStopReason ??= "paused_escalation";
+        return { action: "end" };
+      }
       const prior = (await finish?.(turn, signal)) || undefined;
+      // Pi calls finishTurn even when turn_start paused before onPayload.
+      // No final reply exists yet. Leave the pending WAL opportunity intact.
+      if ((finalizePending || finalizing) && (localStopReason !== null || turn.message.stopReason === "aborted")) {
+        localStopReason ??= "paused_signal";
+        return { action: "end" };
+      }
       if (prior?.action === "end" || turn.message.stopReason === "length" ||
           gateway.getLastUpstreamFailure() || gateway.getProtocolViolations().length !== violationsBefore) return prior;
       const reads: string[] = [];
@@ -478,36 +573,47 @@ export async function runPiAgentTurn(options: RunAgentTurnOptions): Promise<RunA
           reads.push(block.arguments.path);
         const details = result.details as { resultRef?: string; replayed?: boolean; exitCode?: number } | undefined;
         if (block.name === "bash" && typeof block.arguments.command === "string" && details?.resultRef && !details.replayed) {
-          // A failed compound command can invalidate evidence without running the check at all.
-          if (!observeToolAction(block.name, block.arguments.command).categories.length) continue;
-          const evidence = new EvidenceValidityTracker();
-          evidence.observeToolResult({ toolName: block.name, shellCommand: block.arguments.command,
-            isError: result.isError, exitCode: details.exitCode,
-            outputText: result.content.flatMap(c => c.type === "text" ? [c.text] : []).join("\n") });
-          const checks = evidence.getRecords();
-          if (checks.length) verifications.set(details.resultRef, checks.every(check => check.passed));
+          if (ingress) {
+            const verdict = ingress.gate.verdict(block.id);
+            if (verdict) verifications.set(details.resultRef, verdict.passed);
+            continue;
+          }
+          // Legacy adaptive expansion consumes the saved full-stream verdict too.
+          if (details && "verificationPassed" in details && typeof details.verificationPassed === "boolean")
+            verifications.set(details.resultRef, details.verificationPassed);
         }
       }
       const hasTools = turn.toolResults.length > 0;
+      await gateway.waitForPendingSettlements();
       const result = await decisions.next({
+        estimatedNextReserveUsd: gateway.estimatedNextReserveUsd(batchDeltaBytes),
         hasTools, reads, verifications, signal: signal ?? new AbortController().signal,
         bashOnly: hasTools && turn.toolResults.every(r => r.toolName === "bash"),
         readRequiredError: turn.toolResults.some(r => r.isError &&
-          ["edit", "write", "authorized_edit", "authorized_write"].includes(r.toolName) &&
+          isWriteTool(r.toolName) &&
           r.content.some(c => c.type === "text" && /^(READ_REQUIRED|STALE_READ)\b/.test(c.text))),
-        gainedEvidence: turn.toolResults.some(r => !r.isError && r.toolName === "bash"),
+        facts: ingress?.facts,
+        summary: turn.message.content.some(c => c.type === "text" && !!c.text.trim()),
+        // Only the frozen v1 control path counts a successful shell call as a gain.
+        ...(!ingress && { gainedEvidence: turn.toolResults.some(r => r.toolName === "bash" && !r.isError) }),
         writeBlocked: turn.toolResults.some(r => r.isError && r.toolName !== "read" && r.toolName !== "bash" &&
           r.content.some(c => c.type === "text" && /WRITE_DENIED|READ_ONLY_TURN/.test(c.text))),
       });
+      if (result.paused === "paused_budget_limit") {
+        localStopReason ??= result.paused;
+        return { action: "end" };
+      }
       const cap = gateway.exhausted();
       if (cap && (hasTools || result.prompt || cap === "paused_timeout")) {
         requestPause(cap);
         return { action: "end" };
       }
+      if (result.paused) localStopReason ??= result.paused;
       if (result.escalated) localStopReason ??= "paused_escalation";
       if (result.end) return { action: "end" };
       if (result.prompt) {
-        await session.steer(result.prompt);
+        finalizePending = !!result.finalizeOnly;
+        await session.steer(ingress ? ingress.gate.steering(result.prompt) : result.prompt);
         return { action: "continue" };
       }
       return prior;
@@ -527,7 +633,9 @@ export async function runPiAgentTurn(options: RunAgentTurnOptions): Promise<RunA
     }
 
     const unsubscribe = session.subscribe((event: AgentSessionEvent) => {
-      if (event.type === "turn_start") {
+      if (event.type === "auto_retry_start") {
+        gateway.noteRetry(event.attempt);
+      } else if (event.type === "turn_start") {
         agentTurns += 1;
         controlPlane.onAgentTurnStart(agentTurns);
         // Clear previous round's assistant stopReason so an earlier toolUse cannot mask a later failure
@@ -541,15 +649,26 @@ export async function runPiAgentTurn(options: RunAgentTurnOptions): Promise<RunA
       } else if (event.type === "tool_execution_start") {
         toolCalls += 1;
         const callId = normalizeNativeToolCallId(event.toolCallId, extraSecrets);
+        // Pi announces a call before validation/admission. Record rejected non-writes
+        // explicitly, without inventing a command execution or exit status.
+        if (finalizing && !isWriteTool(event.toolName)) {
+          options.onEvent?.("finalize_blocked", { agentTurn: agentTurns, callId, tool: event.toolName, isError: true });
+          return;
+        }
         options.onEvent?.("tool_start", {
           agentTurn: agentTurns,
           ...(callId ? { callId } : {}),
           tool: event.toolName,
-          args: event.args,
+          args: ingress && event.toolName !== "bash" ? { path: event.args?.path } : event.args,
+          ...ingress?.start(event.args),
         });
+        if (finalizing) options.actions.denyFinalizationWrite();
       } else if (event.type === "tool_execution_end") {
         if (event.isError) toolErrors += 1;
+        if (finalizing && !isWriteTool(event.toolName)) return;
         const callId = normalizeNativeToolCallId(event.toolCallId, extraSecrets);
+        const telemetry = ingress?.end(event.toolName, event.toolCallId, event.result, event.isError);
+        batchDeltaBytes += telemetry?.messageDeltaBytes ?? 0;
         const bash = event.toolName === "bash" ? event.result : undefined;
         const preview = bash?.structuredContent?.output ?? bash?.content?.[0]?.text ?? JSON.stringify(event.result);
         options.onEvent?.("tool_end", {
@@ -557,10 +676,14 @@ export async function runPiAgentTurn(options: RunAgentTurnOptions): Promise<RunA
           ...(callId ? { callId } : {}),
           tool: event.toolName,
           ...actionDiagnostics(event.result, event.isError, extraSecrets),
+          ...telemetry,
           ...(bash && { workspace_digest: bash.details?.workspace_digest }),
-          resultPreview: truncateSanitized(preview, 500, extraSecrets),
+          ...(!ingress && { resultPreview: truncateSanitized(preview, 500, extraSecrets) }),
         });
       } else if (event.type === "message_end" && event.message.role === "assistant") {
+        batchDeltaBytes = 0;
+        ingress?.begin(event.message.content.filter(c => c.type === "toolCall").length);
+        if (ingress) finalAssistantText = "";
         lastAssistantStopReason = event.message.stopReason;
         if (event.message.stopReason === "error" || event.message.stopReason === "aborted") {
           lastAssistantErrorMessage = event.message.errorMessage
@@ -586,13 +709,15 @@ export async function runPiAgentTurn(options: RunAgentTurnOptions): Promise<RunA
     });
 
     try {
-      if (!options.abortSignal?.aborted) await session.prompt(promptText);
+      if (!options.abortSignal?.aborted) await session.prompt(resumed ? promptText + "\n" + resumed.prompt : promptText);
       await session.waitForIdle();
     } catch (err) {
       thrownErrorMessage = truncateSanitized(String(err), 600, extraSecrets);
     } finally {
       clearTimeout(wallTimer);
       gateway.setLocalCapHandler(undefined);
+      await gateway.waitForPendingSettlements();
+      gateway.setBudgetHandler(undefined);
       gateway.abortInFlightRequests();
       if (options.abortSignal) {
         options.abortSignal.removeEventListener("abort", onExternalAbort);
@@ -606,7 +731,7 @@ export async function runPiAgentTurn(options: RunAgentTurnOptions): Promise<RunA
       newViolations > 0
         ? gateway.getProtocolViolations()[gateway.getProtocolViolations().length - 1]
         : undefined;
-    const upstreamFailure = gateway.getLastUpstreamFailure();
+    const upstreamFailure = gateway.getDeterministicBudgetFailure() ?? gateway.getLastUpstreamFailure();
 
     const resolved = resolveAgentTurnOutcome({
       newViolations,

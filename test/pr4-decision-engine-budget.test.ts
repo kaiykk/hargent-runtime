@@ -34,8 +34,8 @@ describe("PR4 deterministic routing and legal-set utilities", () => {
   it.each([
     ["A", 15, 30, 2, 1, 1.96, 1.10, "EXPAND_VERIFY"],
     ["A", 3, 30, 2, 1, 1.00, 1.10, "FINISH_OR_HANDOFF"],
-    ["B", 6, 120, 1, 0, 0.25, 2.00, "FINISH_OR_HANDOFF"],
-    ["B", 6, 120, 1, 2, 1.85, 0.20, "EXPAND_VERIFY"],
+    ["B", 6, 120, 1, 0, -0.15, 2.00, "FINISH_OR_HANDOFF"],
+    ["B", 6, 120, 1, 2, 3.05, 0.20, "EXPAND_VERIFY"],
   ] as const)("R4 example %s requests=%i wall=%i checks=%i risk=%i: %f vs %f -> %s",
     (_, requests, wall, checks, risk, expand, finish, chosenAction) => {
       const decision = decide({ allocatableRequests: requests, allocatableWallSec: wall,
@@ -70,14 +70,17 @@ describe("PR4 deterministic routing and legal-set utilities", () => {
     "R3 uses latest trusted result %s and maximum two repairs", state => {
       const failed = { verifications: [green, { ...green, state }, { ...green, source: "supplementary_agent_test" as const }] };
       expect(decide({ sameFailureStreak: 2 }, failed)).toMatchObject({ route: "R3",
-        legalActions: ["EXPLORE_TARGETED", "ESCALATE_HUMAN"], stateVector: { failedRequiredTargets: 1, unrunRequiredTargets: 0 } });
+        legalActions: ["ESCALATE_HUMAN"], chosenAction: "ESCALATE_HUMAN",
+        stateVector: { failedRequiredTargets: 1, unrunRequiredTargets: 0 } });
       expect(decide({ sameFailureStreak: 1, policy: "fixed", allocatableRequests: 1 }, failed).chosenAction).toBe("BOUNDED_REPAIR");
       expect(decide({ sameFailureStreak: 2, policy: "fixed" }, failed).chosenAction).toBe("ESCALATE_HUMAN");
       expect(decide({ allocatableRequests: 1, estimates: { BOUNDED_REPAIR: { requests: 2, wallSec: 2 },
         EXPLORE_TARGETED: { requests: 2, wallSec: 1 } } }, failed).legalActions).toEqual(["ESCALATE_HUMAN"]);
       const scores = decide({ sameFailureStreak: 1, noGainWindow: 1, unlocatedClauses: 4 }, failed).scores;
       expect(scores.BOUNDED_REPAIR).toBeCloseTo(2.2 - 1.5 - 1.2 * (1 / 15 + 0.5));
-      expect(scores.EXPLORE_TARGETED).toBeCloseTo(4.8 + 0.8 - 1.1 - 1.2 * (1 / 15 + 5 / 30));
+      expect(scores.EXPLORE_TARGETED).toBeUndefined();
+      expect(decide({ sameFailureStreak: 1, noGainWindow: 0, unlocatedClauses: 4 }, failed).scores.EXPLORE_TARGETED)
+        .toBeCloseTo(4.8 + 2.2 - 1.2 * (1 / 15 + 5 / 30));
       expect(scores.ESCALATE_HUMAN).toBeCloseTo(2.7);
     });
 
@@ -172,6 +175,7 @@ async function fixture(...replies: Reply[]) {
   fs.writeFileSync(path.join(repo, "app.js"), "original");
   for (const file of ["a.js", "b.js"]) fs.writeFileSync(path.join(repo, file), file);
   fs.writeFileSync(path.join(repo, "suite.test.js"), "require('node:test')('works', () => {});");
+  fs.writeFileSync(path.join(repo, "sibling.test.js"), "require('node:test')('sibling', () => {});");
   const git = (...args: string[]) => execFileSync("git", args, { cwd: repo });
   git("init", "-q");
   git("add", ".");
@@ -266,7 +270,7 @@ it.each(["default", "fixed", "adaptive"])("executes %s with shared real isolatio
   const f = await fixture([
     { name: "write", args: { path: "suite.test.js", content: "bad" } },
     { name: "bash", args: { command: "echo escape > side-effect" } },
-  ], changes, mode === "adaptive" ? [{ name: "bash", args: { command: required.command } }] : "done", "done");
+  ], changes, mode === "adaptive" ? [{ name: "bash", args: { command: "node --test sibling.test.js" } }] : "done", "done");
   const policy = mode === "default" ? "fixed" : mode;
   const args = mode === "default" ? [] : ["--policy", policy];
   const targets = [{ ...required, kind: "build" as const, targetId: "build", command: "node --version" }, required];
@@ -454,13 +458,14 @@ describe("R1 audit on the compiled CLI", () => {
 
   it.each([
     { mode: "ignored", command: "", executed: false, passed: false },
-    { mode: "checked", command: required.command, executed: true, passed: true },
+    { mode: "checked", command: "node --test sibling.test.js", executed: true, passed: true },
+    { mode: "required repeat", command: required.command, executed: false, passed: false },
     { mode: "failed", command: "node --test missing.test.js", executed: true, passed: false },
     { mode: "unrelated", command: "echo hello", executed: false, passed: false },
     { mode: "short-circuited", command: "false && node --test suite.test.js", executed: false, passed: false },
   ])("records observed optional verification when $mode", async ({ command, executed, passed }) => {
     const f = await fixture(changes, command ? [{ name: "bash", args: { command } }] : "done", "done");
-    const { task } = await f.run([...f.start, "--policy", "adaptive", ...manifest(f.root, [required])]);
+    const { task } = await f.run([...f.start, "--policy", "adaptive", ...manifest(f.root, [required])], executed && !passed ? 3 : 0);
     const { entries } = readLogPrefix(f.store.getLogPath(task.taskId));
     const records = entries.filter(e => e.type === "DECISION_RECORDED");
     const events = fs.readFileSync(f.store.getEventsFilePath(task.taskId), "utf8").trim().split("\n")
@@ -471,9 +476,29 @@ describe("R1 audit on the compiled CLI", () => {
       executed ? "EXPAND_VERIFY" : "EXPAND_VERIFY_SKIPPED"]);
     if (executed) expect(expansion[1]?.checkPassed).toBe(passed);
     expect(expansion[0]?.stateVector.untestedModifiedModules).toBe(2);
-    expect(records.at(-1)).toMatchObject({ actualExecutedAction: "COMPLETE_DELIVER",
+    expect(records.at(-1)).toMatchObject({ actualExecutedAction: executed && !passed ? "ESCALATE_HUMAN" : "COMPLETE_DELIVER",
       stateVector: { untestedModifiedModules: passed ? 0 : 2 } });
     expect(f.bodies).toHaveLength(command ? 3 : 2);
     expect(f.bodies[1]).toContain("supplementary check");
   });
+});
+
+it("routes free checks and clean delivery before exhaustion, and exhaustion before escalation", () => {
+  const empty = { remainingRequests: 50, wallLeft: 600, estimatedNextReserveUsd: .13, remainingBudgetUsd: 0 };
+  const tools = { executionState: "running" as const };
+  const failed = { ...tools, verifications: [{ ...green, state: "failed" as const }] };
+  const locate = { ...tools, hasDiff: false, targets: [], verifications: [] };
+  expect(decide({ ...empty, writeBlocked: true }).route).toBe("R1");
+  expect(decide(empty, { ...tools, verifications: [] }).chosenAction).toBe("RUN_REQUIRED_VERIFY");
+  expect(decide({ ...empty, supplementaryDue: true }, tools).chosenAction).toBe("HOST_SUPPLEMENTARY_VERIFY");
+  expect(decide(empty).chosenAction).toBe("FINISH_OR_HANDOFF");
+  for (const input of [tools, failed, locate])
+    expect(decide({ ...empty, sameFailureStreak: 3, noGainWindow: 8 }, input))
+      .toMatchObject({ chosenAction: "PAUSED", reasonCode: "LOCAL_BUDGET_EXHAUSTED" });
+  const tight = { ...empty, remainingBudgetUsd: .11, sameFailureStreak: 1 };
+  expect(decide(tight, failed).chosenAction).toBe("BOUNDED_REPAIR");
+  expect(decide({ ...tight, hasValidWriteGrant: false }, locate).chosenAction).toBe("TARGETED_LOCATE_OR_PATCH");
+  expect(decide(tight, locate)).toMatchObject({ chosenAction: "PATCH_IMPLEMENT", stateVector: { allocatableBudgetUsd: 0 } });
+  expect(decide({ ...tight, remainingBudgetUsd: .16000001 }, locate).stateVector.allocatableBudgetUsd).toBe(.00000001);
+  expect(decide().stateVector).not.toHaveProperty("allocatableBudgetUsd");
 });

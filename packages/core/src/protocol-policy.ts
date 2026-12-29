@@ -103,7 +103,8 @@ export function validateInferenceWirePayload(
         protocol === "openai-completions"
           ? { reasoning_effort: body.reasoning_effort }
           : { output_config: body.output_config },
-      max_tokens: body.max_tokens ?? body.max_completion_tokens ?? null,
+      max_tokens: body.max_completion_tokens ?? body.max_tokens ?? null,
+      toolChoiceNone: body.tool_choice === "none",
       messagesCount,
       toolsCount,
     },

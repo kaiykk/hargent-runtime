@@ -1,18 +1,22 @@
+import { checkDigest, supplementaryOutcome } from "./host-sibling-verify.js";
+import { limits } from "../../core/src/working-set-progress.js";
 import { exportCheckpoint, restoreCheckpoint } from "./checkpoint.js";
 import fs from "node:fs";
 import path from "node:path";
 import {
   TaskLockBusyError,
   buildFaultFixture,
+  capNano,
   buildReleaseGateInput,
   commandTargetId,
   readLogPrefix,
   targetCommand,
   validateTrustedManifest,
-  type TrustedRequirementManifest,
+  type TrustedRequirementManifest, type TrustedAcceptanceTarget,
   TaskStore,
   atomicWrite,
   sanitizeUnknown,
+  truncateSanitized,
   detectTurnExecutionMode,
   type HostWritePolicy,
   type RecoveryDecision,
@@ -46,6 +50,7 @@ import {
   startSandboxContainer,
   verifyDockerEnvironment,
   type RunningSandbox,
+  type RunVerificationOptions,
 } from "./docker-sandbox.js";
 import { CliRestrictedGateway } from "./restricted-gateway.js";
 import {
@@ -68,9 +73,12 @@ export interface InferenceRuntimeOptions {
   model?: string;
   requiredEffort?: string;
   maxRequests?: number;
+  maxCostUsd?: number;
+  maxOutputTokens?: number;
 }
 
 export interface StartTaskInput extends InferenceRuntimeOptions {
+  dynamicDecision?: boolean;
   writePolicy?: HostWritePolicy;
   trustedManifest?: TrustedRequirementManifest;
   repoPath: string;
@@ -115,6 +123,7 @@ export interface VerifyTaskInput {
 }
 
 interface InternalVerifyTaskInput extends VerifyTaskInput {
+  sibling?: TrustedAcceptanceTarget;
   extraSecrets?: readonly string[];
   abortSignal: AbortSignal;
   deadlineMs?: number;
@@ -163,6 +172,7 @@ function isPausedStopReason(reason: TurnStopReason): boolean {
     reason === "paused_signal" ||
     reason === "paused_max_turns" ||
     reason === "paused_escalation" ||
+    reason === "paused_budget_limit" ||
     reason === "paused_request_limit" ||
     reason === "paused_timeout"
   );
@@ -523,7 +533,11 @@ export class HargentTaskService {
     return { assessment, diff };
   }
 
-  private checkLimits(input: { maxRequests?: number; wallTimeoutSec?: number }) {
+  private checkLimits(input: InferenceRuntimeOptions & { wallTimeoutSec?: number }) {
+    if (input.maxCostUsd !== undefined && (!Number.isFinite(input.maxCostUsd) || input.maxCostUsd <= 0))
+      throw new Error("Expected a positive finite --max-cost-usd.");
+    if (input.maxOutputTokens !== undefined && (!Number.isSafeInteger(input.maxOutputTokens) || input.maxOutputTokens <= 0))
+      throw new Error("Expected a positive integer --max-output-tokens.");
     if (!Number.isSafeInteger(input.maxRequests ?? 250) || !Number.isFinite((input.wallTimeoutSec ?? 1800) * 1000))
       throw new Error("Expected an integer request limit and a finite wall timeout.");
   }
@@ -544,7 +558,8 @@ export class HargentTaskService {
     });
 
     const dockerImage = resolveDockerImage(input.dockerImage);
-    if ((input.maxRequests ?? 250) > 0 && (input.wallTimeoutSec ?? 1800) > 0) verifyDockerEnvironment(dockerImage);
+    if ((input.maxRequests ?? 250) > 0 && (input.wallTimeoutSec ?? 1800) > 0 &&
+        (input.maxCostUsd === undefined || capNano(input.maxCostUsd) > 0)) verifyDockerEnvironment(dockerImage);
 
     const taskId = generateTaskId();
     return this.withExecution(taskId, "turn", input.abortSignal, async signal => {
@@ -562,8 +577,11 @@ export class HargentTaskService {
       const task: TaskRecord = {
         schemaVersion: 1,
         trustedManifest,
+        ...(input.policy === "adaptive" && (input.dynamicDecision ?? process.env.HARGENT_CP_DYNAMIC_DECISION === "1") &&
+          { dynamicDecision: true }),
         policy: input.policy ?? "fixed",
-        localBudget: { maxRequests: input.maxRequests ?? 250, maxWallSec: input.wallTimeoutSec ?? 1800 },
+        localBudget: { maxRequests: input.maxRequests ?? 250, maxWallSec: input.wallTimeoutSec ?? 1800,
+          maxCostUsd: input.maxCostUsd, maxOutputTokens: input.maxOutputTokens },
         specVersion: 1,
         workspaceRoot: pinRoot(created.workspacePath),
         writePolicy: input.writePolicy ?? { allowGlobs: ["**"] },
@@ -622,8 +640,8 @@ export class HargentTaskService {
         message: cleanPrompt,
         upstream,
         policy: input.policy ?? "fixed",
-        enableExplorationGovernor: input.policy === "adaptive" && input.enableExplorationGovernor !== false,
-        maxRequests: input.maxRequests,
+        enableExplorationGovernor: input.enableExplorationGovernor === true,
+        maxRequests: input.maxRequests, maxCostUsd: input.maxCostUsd, maxOutputTokens: input.maxOutputTokens,
         verifyCmd: input.verifyCmd,
         verifyTimeoutSec: input.verifyTimeoutSec,
         maxAgentTurns: input.maxAgentTurns,
@@ -653,8 +671,8 @@ export class HargentTaskService {
         requiredEffort: input.requiredEffort ?? task.requiredEffort,
       });
 
-      const { remainingRequests, remainingMs } = this.store.remainingBudget(task.taskId, input);
-      if (remainingRequests > 0 && remainingMs > 0) verifyDockerEnvironment(task.dockerImage);
+      const { remainingRequests, remainingMs, remainingCostUsd } = this.store.remainingBudget(task.taskId, input);
+      if (remainingRequests > 0 && remainingMs > 0 && (remainingCostUsd ?? Infinity) > 0) verifyDockerEnvironment(task.dockerImage);
 
       const nextTurnNumber = task.turns.length + 1;
       const rawMsg = input.message.trim();
@@ -693,8 +711,8 @@ export class HargentTaskService {
         message: cleanMsg,
         upstream,
         policy: input.policy ?? task.policy ?? "fixed",
-        enableExplorationGovernor: (input.policy ?? task.policy) === "adaptive" && input.enableExplorationGovernor !== false,
-        maxRequests: input.maxRequests,
+        enableExplorationGovernor: input.enableExplorationGovernor === true,
+        maxRequests: input.maxRequests, maxCostUsd: input.maxCostUsd, maxOutputTokens: input.maxOutputTokens,
         verifyCmd: input.verifyCmd,
         verifyTimeoutSec: input.verifyTimeoutSec,
         maxAgentTurns: input.maxAgentTurns,
@@ -715,6 +733,8 @@ export class HargentTaskService {
       message: string;
       upstream: ReturnType<typeof validateUpstreamConfig>;
       maxRequests?: number;
+      maxCostUsd?: number;
+      maxOutputTokens?: number;
       verifyCmd?: string;
       verifyTimeoutSec?: number;
       maxAgentTurns?: number;
@@ -724,7 +744,8 @@ export class HargentTaskService {
       abortSignal: AbortSignal;
     },
   ): Promise<TaskActionResult> {
-    const { remainingRequests, remainingMs, reservedRequestsCount } = this.store.remainingBudget(task.taskId, params);
+    const { remainingRequests, remainingMs, reservedRequestsCount, remainingCostUsd, maxCostUsd, maxOutputTokens } =
+      this.store.remainingBudget(task.taskId, params);
     const turnNumber = task.turns.length + 1;
     const digestBefore = computeWorkspaceDigest(task.workspacePath, task.workspaceBaseCommit);
     const diffBefore = getWorkspaceDiff(task.workspacePath, task.workspaceBaseCommit);
@@ -755,7 +776,7 @@ export class HargentTaskService {
     const startedAt = new Date().toISOString();
     const deadlineMs = Date.parse(startedAt) + remainingMs;
     const wallLeft = () => (deadlineMs - Date.now()) / 1000;
-    if (remainingRequests > 0 && remainingMs > 0) {
+    if (remainingRequests > 0 && remainingMs > 0 && (remainingCostUsd ?? Infinity) > 0) {
       this.store.append(task.taskId, { type: "TURN_STARTED", policy: params.policy, hostEnforcement: "enforced",
         readOnlyTurn: task.readOnlyTurn, resume: params.kind === "resume", pid: process.pid, upstreamMode: task.upstreamMode }, startedAt);
       this.store.appendEvent(task.taskId, "turn_started",
@@ -765,13 +786,16 @@ export class HargentTaskService {
 
     const gateway = new CliRestrictedGateway({
       upstream: params.upstream,
+      localAehGateway: task.dynamicDecision === true && params.policy === "adaptive" &&
+        process.env.HARGENT_CP_AEH_CORRELATION === "1",
       allowedModels: [params.upstream.model],
-      maxRequests: remainingRequests,
+      maxRequests: remainingRequests, maxCostUsd, maxOutputTokens,
+      committedCostNano: () => this.store.project(task.taskId).committedCostNano,
       maxWallSec: wallLeft(),
       requestSeqOffset: reservedRequestsCount,
       reserveRequest: info => this.store.reserveRequest(task.taskId, {
         ...info, wallElapsedSec: (Date.parse(info.reservedAt) - Date.parse(startedAt)) / 1000,
-      }),
+      }, { maxCostUsd }),
       settleRequest: info => this.store.append(task.taskId, { type: "REQUEST_SETTLED", ...info }, info.settledAt),
       onAudit: (ev) => {
         this.store.appendEvent(task.taskId, `gateway_${ev.event}`, ev.details, {
@@ -789,10 +813,11 @@ export class HargentTaskService {
     try {
       let turnRes: Awaited<ReturnType<typeof runPiAgentTurn>>;
       let actions: DurableActions | undefined;
-      const cap = gateway.exhausted();
+      const cap = gateway.exhausted() ?? ((remainingCostUsd ?? Infinity) <= 0 ? "paused_budget_limit" : undefined);
       if (interrupted() || cap) {
         turnRes = {
           stopReason: cap ?? "paused_signal",
+          ...(cap === "paused_budget_limit" && { errorCategory: "local_budget_limit" as const }),
           ...(cap === "paused_request_limit" && { errorCategory: "local_request_limit" as const }),
           agentTurns: 0,
           toolCalls: 0,
@@ -842,6 +867,14 @@ export class HargentTaskService {
             actions,
             decisions: {
               store: this.store, taskId: task.taskId, policy: params.policy,
+              dynamic: task.dynamicDecision === true && params.policy === "adaptive",
+              supplementary: async (sibling, signal) => (await this.verifyTaskInternal({
+                taskId: task.taskId, sibling, memoryMb: params.memoryMb, cpus: params.cpus,
+                deadlineMs, timeoutSec: limits.supplementaryWallSec,
+                extraSecrets: [params.upstream.apiKey, gateway.getBridgeToken()],
+                abortSignal: AbortSignal.any([params.abortSignal, signal]),
+              })).verification,
+              maxCostUsd,
               remainingRequests: () => remainingRequests - gateway.getRequestCount(), wallLeft,
               verify: async (targetId, signal) => {
                 const result = await this.verifyTaskInternal({
@@ -931,10 +964,13 @@ export class HargentTaskService {
       };
       const status = concurrentlyAborted ? "aborted" : effectiveStopReason === "completed" ? "awaiting_input" :
         isPausedStopReason(effectiveStopReason) ? "paused" : "failed";
-      const piCheckpointOffset = effectiveStopReason === "completed" ? actions?.syncTurn() : undefined;
+      const piCheckpointOffset = effectiveStopReason === "completed" ? actions?.syncTurn() :
+        isPausedStopReason(effectiveStopReason) && !this.store.project(task.taskId).awaitingRecoveryDecision
+          ? actions?.syncTurn(true) : undefined;
       const persisted = this.store.append(task.taskId, { type: "TURN_ENDED", turn, status, piCheckpointOffset,
         activePid: params.verifyCmd?.trim() && automaticVerification?.workspaceDigest !== digestAfter &&
           status === "awaiting_input" ? process.pid : undefined });
+      if (status === "aborted") fs.rmSync(path.join(this.store.getTaskDir(task.taskId), "tool-outputs"), { recursive: true, force: true });
       if (status === "paused" || status === "aborted") {
         this.store.finishCancellation(task.taskId, effectiveStopReason);
       }
@@ -991,7 +1027,7 @@ export class HargentTaskService {
     if (!input.command?.trim() && !input.targetId) throw new Error("Expected --target or --cmd.");
     if (!this.store.hasTaskData(input.taskId)) throw new Error(`Task "${input.taskId}" not found.`);
     return this.withExecution(input.taskId, "verify", input.abortSignal, (signal, lock) =>
-      this.verifyTaskInternal({ ...input, abortSignal: signal }, lock.recoveredVerification));
+      this.verifyTaskInternal({ ...input, sibling: undefined, abortSignal: signal }, lock.recoveredVerification));
   }
 
   private async verifyTaskInternal(input: InternalVerifyTaskInput, recovered?: VerificationRecord): Promise<TaskActionResult> {
@@ -1000,7 +1036,9 @@ export class HargentTaskService {
     const requested = input.command?.trim();
     const matches = targets.filter(t => input.targetId !== undefined ?
       t.targetId === input.targetId : targetCommand(t) === requested);
-    const target = matches.length === 1 ? matches[0] : undefined;
+    const target = input.sibling ?? (matches.length === 1 ? matches[0] : undefined);
+    if (input.sibling && (!task.dynamicDecision || task.policy !== "adaptive" ||
+        targets.some(t => targetCommand(t) === targetCommand(input.sibling!)))) throw new Error("Invalid supplementary target.");
     if (input.targetId !== undefined && !target) throw new Error("Unknown trusted target.");
     const command = target ? targetCommand(target) : requested;
     if (!command || (requested !== undefined && command !== requested))
@@ -1034,7 +1072,9 @@ export class HargentTaskService {
     const remainingMs = Math.ceil(deadlineMs - Date.now());
     if (remainingMs <= 0) return pauseForWall();
     const signal = AbortSignal.any([input.abortSignal, AbortSignal.timeout(remainingMs)]);
-    const record = await runVerificationInSandbox({
+    const options: RunVerificationOptions = {
+      dynamic: task.dynamicDecision === true && task.policy === "adaptive",
+      supplementary: !!input.sibling,
       snapshotRoot: this.snapshotRoot(task.taskId),
       containers: this.containers(task.taskId),
       beforeCommand: () => {
@@ -1065,35 +1105,89 @@ export class HargentTaskService {
           childPid: info.childPid ?? null,
         });
       },
-    });
-
-    const wallLimitReached = Date.now() >= deadlineMs && !this.store.cancellation(task.taskId);
-    if (wallLimitReached) {
-      record.outcome = "timeout";
-      record.timedOut = true;
-      record.exitCode = 124;
-      delete record.interrupted;
-      delete record.interruptedSignal;
-    }
-    record.specVersion = task.specVersion ?? 1;
-    record.workspaceTreeSha = snapshotDigest;
-    record.targetId = targetId;
-    record.targetKind = target?.kind ?? "behavioral_test";
-    record.targetSource = target?.source ?? (task.trustedManifest ? "supplementary_agent_test" : "human_confirmed");
-    const postDigest = computeWorkspaceDigest(task.workspacePath, task.workspaceBaseCommit);
-    const confirmed = executing && !record.timedOut && !record.interrupted && record.exitCode !== 124;
-    // Only a task deadline after confirmed disposal of the isolated snapshot
-    // can close this intent. A crash or failed teardown still needs recovery.
-    if (executing && wallLimitReached)
-      this.store.append(task.taskId, { type: "ACTION_ABORTED", actionSeq: seq, actionKey: key, reason: "paused_timeout" });
-    if (confirmed) {
-      const dir = this.store.getTaskDir(task.taskId);
-      const resultRef = `action-results/${seq}.json`;
-      fs.mkdirSync(path.join(dir, "action-results"), { recursive: true, mode: 0o700 });
-      atomicWrite(path.join(dir, resultRef), JSON.stringify(sanitizeUnknown(record)));
-      // Verification executed on a disposable snapshot. Never adopt edits to the delivery tree.
-      this.store.append(task.taskId, { type: "ACTION_COMMITTED", actionSeq: seq, actionKey: key,
-        postWorkspaceDigest: postDigest, resultRef, piCheckpointOffset: projection.lastPiCheckpointOffset });
+    };
+    let intentClosed = false, recoveryRecorded = false;
+    const recover = (reason: string, code?: string, message?: string) => {
+      if (intentClosed || recoveryRecorded) return;
+      this.store.append(task.taskId, {
+        type: "RECOVERY_REQUIRED", actionSeq: seq, actionKey: key, isError: true, unconfirmedReason: reason,
+        ...(code && { errorCode: truncateSanitized(code, 100, input.extraSecrets) }),
+        ...(message && { errorMessage: truncateSanitized(message, 600, input.extraSecrets) }),
+      });
+      recoveryRecorded = true;
+    };
+    let record: VerificationRecord, postDigest: string, confirmed: boolean, wallLimitReached: boolean;
+    let failure = "VERIFY_TEARDOWN_FAILED";
+    try {
+      // A supplementary snapshot mismatch or launch failure itself requires
+      // recovery, so cover the entire attempt with the host verification intent.
+      if (input.sibling) {
+        options.beforeCommand!();
+        options.beforeCommand = undefined;
+      }
+      record = await runVerificationInSandbox(options);
+      failure = "VERIFY_PERSIST_FAILED";
+      wallLimitReached = Date.now() >= deadlineMs && !this.store.cancellation(task.taskId);
+      if (wallLimitReached) {
+        record.outcome = "timeout";
+        record.timedOut = true;
+        record.exitCode = 124;
+        delete record.interrupted;
+        delete record.interruptedSignal;
+      }
+      record.specVersion = task.specVersion ?? 1;
+      record.workspaceTreeSha = snapshotDigest;
+      record.targetId = targetId;
+      record.targetKind = target?.kind ?? "behavioral_test";
+      record.targetSource = target?.source ?? (task.trustedManifest ? "supplementary_agent_test" : "human_confirmed");
+      postDigest = computeWorkspaceDigest(task.workspacePath, task.workspaceBaseCommit);
+      if (options.dynamic) {
+        record.postWorkspaceDigest = postDigest;
+        record.streamComplete = record.streamComplete === true && !record.timedOut && !record.interrupted;
+        if (record.outcome === "passed" && (!record.streamComplete || record.assertionErrorDetected))
+          record.outcome = "failed";
+      }
+      if (input.sibling) {
+        record.targetSource = "host_supplementary";
+        record.checkDigest = checkDigest(command);
+        record.checkOutcome = supplementaryOutcome(record);
+        if (record.checkOutcome === "FAILED_ASSERTION") {
+          record.failureSignature = actionKey("supplementary-failure", [projection.specVersion, record.checkDigest]);
+        }
+        if (record.checkOutcome !== "PASSED" && record.outcome === "passed") record.outcome = "failed";
+      }
+      confirmed = input.sibling ? executing && record.checkOutcome !== "RECOVERY_REQUIRED" : executing && !record.timedOut && !record.interrupted && record.exitCode !== 124;
+      // Only a task deadline after confirmed disposal of the isolated snapshot
+      // can close this intent. A crash or failed teardown still needs recovery.
+      if (input.sibling && !confirmed) {
+        recover("SUPPLEMENTARY_UNCONFIRMED");
+      } else if (!input.sibling && executing && wallLimitReached) {
+        this.store.append(task.taskId, { type: "ACTION_ABORTED", actionSeq: seq, actionKey: key, reason: "paused_timeout" });
+        intentClosed = true;
+      } else if (confirmed) {
+        const dir = this.store.getTaskDir(task.taskId);
+        const resultRef = `action-results/${seq}.json`;
+        fs.mkdirSync(path.join(dir, "action-results"), { recursive: true, mode: 0o700 });
+        atomicWrite(path.join(dir, resultRef), JSON.stringify(sanitizeUnknown(record)));
+        // Verification executed on a disposable snapshot. Never adopt edits to the delivery tree.
+        this.store.append(task.taskId, { type: "ACTION_COMMITTED", actionSeq: seq, actionKey: key,
+          postWorkspaceDigest: postDigest, resultRef, piCheckpointOffset: projection.lastPiCheckpointOffset });
+        intentClosed = true;
+      } else if (executing) {
+        if (record.interrupted) recover("VERIFY_INTERRUPTED", record.interruptedSignal ?? "VERIFY_INTERRUPTED");
+        else recover("VERIFY_TIMEOUT", "VERIFY_TIMEOUT");
+      }
+    } catch (err) {
+      // append can throw publishing a view after the WAL entry is already durable.
+      if (!intentClosed && !recoveryRecorded) {
+        try {
+          const state = this.store.project(task.taskId);
+          if (state.pendingIntent?.actionSeq === seq && state.pendingIntent.actionKey === key &&
+              !state.events.some(e => e.type === "recovery_required" && e.details.actionSeq === seq))
+            recover(failure, err instanceof WorkspaceGuardError ? err.code : undefined, String(err));
+        } catch { /* Preserve the primary exception. The open intent itself still blocks takeover. */ }
+      }
+      throw err;
     }
     this.store.append(task.taskId, { type: "VERIFICATION_RECORDED", actionSeq: confirmed ? seq : undefined, record });
     this.store.appendEvent(task.taskId, "verification_recorded", {
@@ -1118,7 +1212,7 @@ export class HargentTaskService {
     });
 
     if (wallLimitReached) return pauseForWall(record);
-    if (record.interrupted || this.store.cancellation(task.taskId)) this.store.finishCancellation(task.taskId, "verification_signal");
+    if ((!input.sibling && record.interrupted) || this.store.cancellation(task.taskId)) this.store.finishCancellation(task.taskId, "verification_signal");
     return { ...this.getStatus(task.taskId), verification: record };
   }
 
@@ -1137,6 +1231,7 @@ export class HargentTaskService {
         `The ${action} request for task "${taskId}" is pending confirmation. Check hargent status ${taskId}.`);
     if (receipt === "already_aborted" && action === "pause")
       throw new WorkspaceGuardError("TASK_ABORTED", `Task "${taskId}" is already aborted.`);
+    if (action === "abort") fs.rmSync(path.join(this.store.getTaskDir(taskId), "tool-outputs"), { recursive: true, force: true });
     return this.getStatus(taskId);
   }
 

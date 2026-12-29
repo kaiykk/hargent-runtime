@@ -1,0 +1,19 @@
+{
+  "version": "v2",
+  "closeoutRequestReserve": 2,
+  "closeoutBudgetReserveUsd": 0.03,
+  "requiredWallSec": 30,
+  "supplementaryWallSec": 60,
+  "maxSupplementaryRepairs": 1,
+  "maxRequiredRepairs": 2,
+  "maxPreEditResets": 2,
+  "maxCandidates": 32,
+  "maxReadUnits": 512,
+  "bucketSize": 100,
+  "narrowDebt": 3,
+  "narrowWeak": 4,
+  "narrowBash": 3,
+  "haltZero": 3,
+  "haltNoStrong": 6,
+  "haltPostNarrow": 2
+}

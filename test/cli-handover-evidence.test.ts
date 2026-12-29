@@ -819,7 +819,7 @@ describe("Multi-turn verification applicability, handover visibility, and worksp
     }
   });
 
-  it("c102da8 handover consistency (pure core): prevents command_only from eclipsing test_suite pass, aligns reverted-diverged state, surfaces sanitized stopReason/adopted-external/repeat-cmd without leaking notes/host paths, and avoids suggesting non-test commands", () => {
+  it("handover consistency (pure core): prevents command_only from eclipsing test_suite pass, aligns reverted-diverged state, surfaces sanitized stopReason/adopted-external/repeat-cmd without leaking notes/host paths, and avoids suggesting non-test commands", () => {
     const req1 = { id: "R1", turn: 1, kind: "initial" as const, text: "Normalize numeric timeout window", status: "active" as const, addedAt: "2026-12-24T12:00:00.000Z" };
     const req2 = { id: "R2", turn: 2, kind: "constraint" as const, text: "Reject non-finite strings", status: "active" as const, addedAt: "2026-12-24T12:01:00.000Z" };
     const req1Digest = computeRequirementsDigest([req1]);
@@ -977,7 +977,7 @@ describe("Multi-turn verification applicability, handover visibility, and worksp
     expect(contract).not.toContain(LOG_SENTINEL);
   });
 
-  it("c102da8 handover consistency (CLI multi-process + non-executing double): aligns list/status/chat on reverted divergence, exposes unverified self-report & superseded reqs without suggesting non-test cmds, redacts export-log across all layers, and verifies no-rules-file control", async () => {
+  it("handover consistency (CLI multi-process + non-executing double): aligns list/status/chat on reverted divergence, exposes unverified self-report & superseded reqs without suggesting non-test cmds, redacts export-log across all layers, and verifies no-rules-file control", async () => {
     const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "hargent-handover-c102-"));
     cleanups.push(() => fs.rmSync(tmpBase, { recursive: true, force: true }));
 

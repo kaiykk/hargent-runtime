@@ -1,4 +1,5 @@
 export * from "./types.js";
+export * from "./budget-preflight.js";
 export * from "./sanitize.js";
 export * from "./protocol-policy.js";
 export * from "./verification.js";
