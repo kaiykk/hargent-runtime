@@ -73,6 +73,7 @@ function bashCommand(state: ReturnType<TaskStore["project"]>, intent: ActionInte
 /** One awaited boundary per assistant message, after its whole batch of serialized tools. */
 export class TurnDecisions {
   private readonly located = new Set<string>();
+  private readonly zeroDiffTried = new Set<string>();
   private steps = 0;
   private bashExploreSteps = 0;
   private noGain = 0;
@@ -187,6 +188,7 @@ export class TurnDecisions {
     const feedback: string[] = [];
     const readHint = "Call the dedicated read tool on the target file first to authorize edit/write; bash runs in a disposable copy.";
     if (boundary.readRequiredError) feedback.push(readHint);
+    let ranZeroDiffVerify = false;
     for (;;) {
       const { task, specVersion, authorizations } = state;
       const input = buildReleaseGateInput(task, tree, diff.changedFiles.length > 0, diff.patch);
@@ -287,14 +289,26 @@ export class TurnDecisions {
         state = store.project(taskId);
         continue;
       }
-      if (action === "RUN_REQUIRED_VERIFY") {
+      // At a clean zero-diff stop, check each trusted target once. A failure may
+      // change the engine route to R3, but must not start a model repair turn.
+      const zeroDiff = !boundary.hasTools && !task.readOnlyTurn && !input.hasDiff && !input.workspaceDiverged &&
+        !state.awaitingRecoveryDecision && !!trustedManifest?.targets.length &&
+        ((decision.route === "R5" && action !== "ESCALATE_HUMAN") || ranZeroDiffVerify);
+      if (zeroDiff || action === "RUN_REQUIRED_VERIFY") {
         // A historical one-off human command is evidence, not authorization to run it again.
-        const target = trustedManifest?.targets.find(t => gate.perTargetResults[t.targetId]?.outcome === "unverified");
+        const key = (id: string) => `${specVersion}:${tree}:${id}`;
+        const target = trustedManifest?.targets.find(t => gate.perTargetResults[t.targetId]?.outcome === "unverified" &&
+          (!zeroDiff || !this.zeroDiffTried.has(key(t.targetId))));
+        if (zeroDiff && !target) { record("AWAIT_USER"); return {}; }
         if (!target || input.workspaceDiverged) { record("REQUIRE_EXPLICIT_VERIFY"); return {}; }
+        if (zeroDiff) {
+          this.zeroDiffTried.add(key(target.targetId));
+          ranZeroDiffVerify = true;
+        }
         const result = await verify(target.targetId, boundary.signal);
         if (!result) { record("PAUSED"); return { end: true, paused: "paused_timeout" }; }
-        record(action, dynamic ? { targetSource: "host_required" } : {});
-        feedback.push(`Required check ${target.targetId}: ${result.outcome}.`);
+        record("RUN_REQUIRED_VERIFY", dynamic ? { targetSource: "host_required" } : {});
+        if (!zeroDiff) feedback.push(`Required check ${target.targetId}: ${result.outcome}.`);
         if (result.snapshotMismatch || result.workspaceDigest !== tree ||
             computeWorkspaceDigest(workspacePath, workspaceBaseCommit) !== tree) return { end: true };
         state = store.project(taskId);

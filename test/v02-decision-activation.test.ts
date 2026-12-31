@@ -733,20 +733,37 @@ describe("compiled CLI loopback activity", () => {
 
   it("keeps verify intent open and projects VERIFY_TEARDOWN_FAILED when inspect stays true", async () => {
     const { id, store, env, flags } = await smoke("fixed", []);
+    // A clean zero-diff start has already completed one trusted host check.
+    const initial = store.project(id);
+    const prefix = readLogPrefix(store.getLogPath(id)).entries;
+    const first = prefix.filter(e => e.type === "ACTION_INTENT");
+    expect(first).toMatchObject([{ toolName: "verify" }]);
+    expect(prefix.filter(e => e.type === "ACTION_COMMITTED")).toMatchObject([
+      { actionSeq: first[0]!.actionSeq, actionKey: first[0]!.actionKey },
+    ]);
+    expect(initial.pendingIntent).toBeUndefined();
+    expect(initial.task.verifications).toMatchObject([
+      { targetId: target.targetId, targetSource: "trusted_manifest", outcome: "passed" },
+    ]);
+
     const result = await runBuiltCli(["verify", id, "--target", target.targetId, ...flags], { ...env, STUCK_VERIFY: "1" });
     expect(result.code).toBe(1);
     expect(result.stderr).toMatch(/Cannot prove container .* stopped/);
     const { entries } = readLogPrefix(store.getLogPath(id));
-    const intent = entries.find(e => e.type === "ACTION_INTENT");
-    expect(intent).toMatchObject({ toolName: "verify" });
+    const appended = entries.slice(prefix.length);
+    const next = appended.filter(e => e.type === "ACTION_INTENT");
+    expect(next).toMatchObject([{ toolName: "verify", actionSeq: first[0]!.actionSeq + 1 }]);
+    const intent = next[0]!;
+    expect(intent.actionKey).not.toBe(first[0]!.actionKey);
     const state = store.project(id);
-    expect(state.pendingIntent?.actionKey).toBe(intent!.actionKey);
+    expect(state.pendingIntent?.actionKey).toBe(intent.actionKey);
     expect(state.awaitingRecoveryDecision).toBe(true);
     expect(state.activeContainers.size).toBe(1);
-    expect(state.task.verifications).toHaveLength(0);
-    const details = { unconfirmedReason: "VERIFY_TEARDOWN_FAILED", actionSeq: intent!.actionSeq,
+    expect(appended.filter(e => e.type === "VERIFICATION_RECORDED")).toHaveLength(0);
+    expect(state.task.verifications).toEqual(initial.task.verifications);
+    const details = { unconfirmedReason: "VERIFY_TEARDOWN_FAILED", actionSeq: intent.actionSeq,
       errorMessage: expect.stringContaining("Cannot prove container") };
-    expect(entries.filter(e => e.type === "RECOVERY_REQUIRED")).toMatchObject([{ ...details, actionKey: intent!.actionKey, isError: true }]);
+    expect(entries.filter(e => e.type === "RECOVERY_REQUIRED")).toMatchObject([{ ...details, actionKey: intent.actionKey, isError: true }]);
     expect(state.events.filter(e => e.type === "recovery_required")).toMatchObject([{ details }]);
     console.log("verify", "recovery_required", "VERIFY_TEARDOWN_FAILED", "pending=true");
   });

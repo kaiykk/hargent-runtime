@@ -559,7 +559,11 @@ export class HargentTaskService {
 
     const dockerImage = resolveDockerImage(input.dockerImage);
     if ((input.maxRequests ?? 250) > 0 && (input.wallTimeoutSec ?? 1800) > 0 &&
-        (input.maxCostUsd === undefined || capNano(input.maxCostUsd) > 0)) verifyDockerEnvironment(dockerImage);
+        (input.maxCostUsd === undefined || capNano(input.maxCostUsd) > 0)) {
+      verifyDockerEnvironment(dockerImage, {
+        totalBudgetMs: Math.min(60_000, Math.max(1_000, Math.floor((input.wallTimeoutSec ?? 1800) * 1000 * 0.5))),
+      });
+    }
 
     const taskId = generateTaskId();
     return this.withExecution(taskId, "turn", input.abortSignal, async signal => {
@@ -672,7 +676,11 @@ export class HargentTaskService {
       });
 
       const { remainingRequests, remainingMs, remainingCostUsd } = this.store.remainingBudget(task.taskId, input);
-      if (remainingRequests > 0 && remainingMs > 0 && (remainingCostUsd ?? Infinity) > 0) verifyDockerEnvironment(task.dockerImage);
+      if (remainingRequests > 0 && remainingMs > 0 && (remainingCostUsd ?? Infinity) > 0) {
+        verifyDockerEnvironment(task.dockerImage, {
+          totalBudgetMs: Math.min(60_000, Math.max(1_000, Math.floor(remainingMs * 0.5))),
+        });
+      }
 
       const nextTurnNumber = task.turns.length + 1;
       const rawMsg = input.message.trim();
@@ -1068,7 +1076,7 @@ export class HargentTaskService {
     let executing = false;
 
     this.store.append(task.taskId, { type: "VERIFICATION_STARTED", pid: process.pid }, new Date(startedAt).toISOString());
-    verifyDockerEnvironment(task.dockerImage);
+    verifyDockerEnvironment(task.dockerImage, { deadlineMs: Math.min(deadlineMs, startedAt + 60_000) });
     const remainingMs = Math.ceil(deadlineMs - Date.now());
     if (remainingMs <= 0) return pauseForWall();
     const signal = AbortSignal.any([input.abortSignal, AbortSignal.timeout(remainingMs)]);

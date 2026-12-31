@@ -356,13 +356,17 @@ function runDockerSync(args: string[], timeoutMs = 30_000): {
   };
 }
 
+function dockerTimeoutMessage(action: string): string {
+  return `Docker command timed out while attempting to ${action}. Check that the Docker daemon is responsive.`;
+}
+
 function formatDockerSpawnError(action: string, res: ReturnType<typeof runDockerSync>): string {
   if (res.error) {
     if (res.error.code === "ENOENT") {
       return `Docker CLI ("docker") was not found in PATH while attempting to ${action}. Hargent requires Docker for --network=none isolation and never falls back to host execution.`;
     }
     if (res.error.code === "ETIMEDOUT") {
-      return `Docker command timed out while attempting to ${action}. Check that the Docker daemon is responsive.`;
+      return dockerTimeoutMessage(action);
     }
     return `Docker failed to ${action}: ${res.error.message}`;
   }
@@ -370,7 +374,18 @@ function formatDockerSpawnError(action: string, res: ReturnType<typeof runDocker
   return `Docker failed to ${action} (exit=${res.status}): ${detail || "unknown error"}`;
 }
 
-export function verifyDockerEnvironment(image: string): void {
+export interface VerifyDockerEnvOptions {
+  run?: typeof runDockerSync;
+  sleep?: (ms: number) => void;
+  now?: () => number;
+  deadlineMs?: number;
+  totalBudgetMs?: number;
+  attemptTimeoutMs?: number;
+  maxAttempts?: number;
+  retryDelayMs?: number;
+}
+
+export function verifyDockerEnvironment(image: string, opts: VerifyDockerEnvOptions = {}): void {
   const trimmed = image.trim();
   if (!trimmed) {
     throw new Error(
@@ -378,16 +393,40 @@ export function verifyDockerEnvironment(image: string): void {
     );
   }
 
-  const info = runDockerSync(["info", "--format", "{{.ServerVersion}}"], 15_000);
-  if (info.error || info.status !== 0) {
-    throw new Error(formatDockerSpawnError("connect to Docker daemon", info));
+  const { run = runDockerSync, now = Date.now,
+    sleep = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms) } = opts;
+  const deadline = opts.deadlineMs ?? (now() + Math.max(1, Math.floor(opts.totalBudgetMs ?? 60_000)));
+  const attemptTimeoutMs = Math.floor(opts.attemptTimeoutMs ?? 20_000);
+  const maxAttempts = Math.max(1, Math.floor(opts.maxAttempts ?? 3));
+  const retryDelayMs = Math.max(0, Math.floor(opts.retryDelayMs ?? 1_000));
+
+  // Both probes spend the same wall budget, including backoff. A zero
+  // spawnSync timeout would disable its time limit entirely.
+  function probe(args: string[], action: string) {
+    for (let attempt = 1; ; attempt++) {
+      const remaining = Math.floor(deadline - now());
+      if (remaining <= 0) {
+        throw Object.assign(new Error(dockerTimeoutMessage(action)), { code: "ETIMEDOUT" });
+      }
+      const res = run(args, Math.max(1, Math.min(attemptTimeoutMs, remaining)));
+      if (!res.error) return res;
+      if (res.error.code === "ETIMEDOUT" && attempt < maxAttempts) {
+        const remainingAfter = Math.floor(deadline - now());
+        const wantDelay = retryDelayMs * attempt;
+        if (remainingAfter - wantDelay > 1) {
+          if (wantDelay > 0) sleep(wantDelay);
+          continue;
+        }
+      }
+      throw Object.assign(new Error(formatDockerSpawnError(action, res)), { code: res.error.code });
+    }
   }
 
-  const inspect = runDockerSync(["image", "inspect", trimmed], 15_000);
-  if (inspect.error || inspect.status !== 0) {
-    if (inspect.error) {
-      throw new Error(formatDockerSpawnError(`inspect image "${trimmed}"`, inspect));
-    }
+  const info = probe(["info", "--format", "{{.ServerVersion}}"], "connect to Docker daemon");
+  if (info.status !== 0) throw new Error(formatDockerSpawnError("connect to Docker daemon", info));
+
+  const inspect = probe(["image", "inspect", trimmed], `inspect image "${trimmed}"`);
+  if (inspect.status !== 0) {
     throw new Error(
       `Config error: Docker sandbox image "${trimmed}" is not available locally (Hargent will not auto-pull images during offline runs).`,
     );

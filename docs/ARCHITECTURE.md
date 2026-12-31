@@ -59,9 +59,15 @@ Model-authored tests are tagged `supplementary_agent_test` and cannot substitute
 
 ---
 
-## 3. Decisions and inference budgets (v0.3–v0.3.3)
+## 3. Decisions and inference budgets (v0.3–v0.3.5)
 
 Start with `HARGENT_CP_DYNAMIC_DECISION=1` and `--policy adaptive` to persist the dynamic policy on the task. The [decision engine](../packages/core/src/decision-engine.ts) records `weightsVersion` so a replay can distinguish [v2](../packages/core/src/policy-weights.v2.json) from the earlier scoring path. Both policies use the same release gate.
+
+### Startup and empty diffs
+
+[`verifyDockerEnvironment`](../packages/cli/src/docker-sandbox.ts) gives `docker info` and `docker image inspect` a shared deadline. By default, each probe can try up to three times, with a 20-second attempt limit and 60 seconds total, including backoff. Only `ETIMEDOUT` qualifies for retry. A missing image fails immediately.
+
+At a clean stop with no tools, no diff and a trusted manifest, [the turn controller](../packages/cli/src/turn-decisions.ts) runs each outstanding required check once per spec version, workspace digest and target under either policy. Read-only turns, workspace drift and pending recovery block this path. A failed check leaves the task waiting for the user. Even a pass cannot trigger `COMPLETE_DELIVER` with an empty diff.
 
 ### Exploration before the first edit
 
@@ -85,7 +91,7 @@ The [post-check classifier](../packages/cli/src/post-check-command.ts) distingui
 
 ### What the measurements cover
 
-In 55 historical runs (603 settled requests, two pending), cached input used 89.69% of tokens and 7.54% of spend. Output used 3.89% of tokens and 65.47% of spend. A separate series ran 30 exploratory trials across Python, TypeScript and Go. The final 12 trials yielded three complete pairs and four invalid trials. Adaptive vs fixed delivered 2/3 vs 0/3 on complete pairs, with 46 vs 66 tool steps. Across all six planned pairs the delivery difference was bounded by `[0, 4]/6`. The lower bound includes zero, so the decision remains `HOLD_FORMAL_PROMOTE`. These aggregates predate the latest prompt change.
+The [paired results](../README.md#paired-evaluations) separate 55 historical traces from 46 live runs across six batches. In v0.3.2, the three valid pairs took 46 adaptive and 66 fixed tool steps. Over all six planned pairs the delivery gap was bounded by `[0, 4]/6`. In v0.3.5, both policies delivered all three tasks. These small samples leave the fixed baseline in place.
 
 ## 4. Planned extensions
 

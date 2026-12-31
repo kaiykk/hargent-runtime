@@ -36,6 +36,12 @@ Start a new task with both `HARGENT_CP_DYNAMIC_DECISION=1` and `--policy adaptiv
 - After a green run, a denied write can trigger one `FINALIZE_ONLY` request with `tool_choice="none"`. The host checks for both an unchanged code tree and the absence of a matching write intent. It consumes the opportunity atomically with the request reservation.
 - The gateway checks the worst-case reservation in fixed units of `1e-8` USD before sending. It pauses if the request would exceed the cap and never retries a deterministic budget `429`.
 
+### Startup and no-change checks in v0.3.5
+
+[`verifyDockerEnvironment`](packages/cli/src/docker-sandbox.ts) shares one absolute deadline across the Docker daemon probe, image inspection and retry delays. Only timeouts trigger retries. When a turn ends without tool calls or edits and execution is allowed, both policies ask the host to run outstanding required checks from the trusted manifest. Each target gets one attempt per requirement version and workspace digest. The grader can accept a no-change task while the CLI still forbids `COMPLETE_DELIVER` on an empty diff.
+
+Offline verification passed 304/304 standalone tests in 21 files and 38/38 interoperability tests with the companion grader.
+
 ## Quickstart
 
 Requires Node.js `>=22.19` and `pnpm`. Docker (or Colima on macOS) with a local image is only needed for live `--network=none` tasks and Docker test suites; the offline tests below run without a container daemon.
@@ -83,7 +89,20 @@ See [docs/CLI_USAGE.md](docs/CLI_USAGE.md) for `continue`, `review`, `signoff`, 
 
 Across 55 historical runs, cached input accounted for `89.69%` of tokens and `7.54%` of spend. Output accounted for `3.89%` of tokens and `65.47%` of spend. These shares cover 603 settled requests and exclude two pending requests.
 
-A separate exploratory comparison covered 30 runs across Python, TypeScript and Go. Four runs in the final six pairs were invalid. In the three pairs with two valid runs, adaptive delivered `2/3` tasks on 27 requests and fixed delivered `0/3` on 39. Across all six pairs, the lower bound on the delivery difference was zero and settled spend was higher for adaptive (`$0.2600` vs `$0.2109`). The baseline stays in place (`HOLD_FORMAL_PROMOTE`).
+Six comparisons started 46 live runs. Each task pairs a fixed policy with an adaptive one. A pair counts only when both verdicts are valid. The table lists Hargent study versions and settled charges.
+
+| Version | Runs started | Settled USD | Observation |
+| --- | ---: | ---: | --- |
+| v0.3 | 12 | 0.4420 | 5 of 6 pairs were valid. Across all six tasks, adaptive delivered two and fixed delivered none. |
+| v0.3.1 | 6 | 0.2837 | Three runs lacked room to reserve the next request. The batch stopped early. |
+| v0.3.2 | 12 | 0.4709 | 3/6 valid pairs. Adaptive delivered 2/3 and fixed 0/3. With missing outcomes included, the lower bound on the delivery gap was zero. |
+| v0.3.3 | 4 | 0.0305 | 1/3 valid pairs. Two HTTP 500 responses stopped the batch before the last pair started. |
+| v0.3.4 | 6 | 0.0268 | 0/3 valid pairs. Three runs hit infrastructure failures. Another correctly left the code alone but lacked required test evidence. |
+| v0.3.5 | 6 | 0.0405 | 3/3 valid pairs, 6/6 trusted deliveries, zero false passes and no over-edits. All 40 requests settled. |
+
+Pending charges were capped at $0.1162 for v0.3.2 and $0.0863 for v0.3.3. In the latest batch, both policies rechecked changed requirements over two turns in pi-mono (TypeScript) and Teleport (Go). The cache gap was zero across all four turn boundaries (`max G=0`, where G is the previous input token count minus current cached tokens, floored at zero). Entireio (Go) needed no changes. Each policy produced a zero-byte patch and the host ran the required check once per run.
+
+Both policies delivered on all three tasks, with just one run per policy per task. Adaptive changed fewer lines (48 vs 58 additions and deletions) but generated 2,701 more output tokens. It cost `$0.02206948` against `$0.01846251` for fixed, a 19.54% premium. This sample cannot establish a winner. We retain the fixed baseline under `EXPLORATORY_OBSERVATION_ONLY (HOLD_FORMAL_PROMOTE)`.
 
 These are historical observations. The offline tests exercise the mechanisms and cannot reconstruct the live bills.
 

@@ -23,6 +23,7 @@ set -- \
   test/v03-ingress-and-supplementary.test.ts \
   test/v031-finalize-and-runners.test.ts \
   test/v032-budget-preflight.test.ts \
+  test/v035-docker-probe.test.ts \
   test/v3-cycle2-control-plane.test.ts
 for suite do
   test -f "$suite" || { echo "Missing $suite" >&2; exit 1; }
